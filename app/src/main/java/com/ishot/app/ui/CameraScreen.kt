@@ -301,7 +301,7 @@ fun CameraScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (capabilities?.supportsUltraHdr == true && settings.proXdrEnabled && studio.frame == FrameStyle.NONE) {
+                    if (capabilities?.supportsUltraHdr == true && settings.proXdrEnabled) {
                         Text(
                             text = "ProXDR",
                             color = iShotColors.FilmAmber,

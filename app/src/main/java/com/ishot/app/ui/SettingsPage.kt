@@ -337,7 +337,7 @@ fun SettingsPage(
             if (capabilities?.supportsUltraHdr == true) {
                 SettingsToggleCard(
                     title = "原生 ProXDR (Ultra HDR)",
-                    subtitle = "开启硬件 JPEG_R 直出；原片无相框模式完整保留高动态 Gainmap",
+                    subtitle = "硬件 JPEG_R 直出；全部胶卷滤镜、自绘相框与基础相框均完整保留 ProXDR",
                     checked = settings.proXdrEnabled,
                     onCheckedChange = {
                         onTickHaptic()

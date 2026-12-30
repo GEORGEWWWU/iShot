@@ -59,11 +59,6 @@ object PhotoStorage {
             val marketModel = DeviceModelResolver.getMarketModel()
 
             val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio)
-            val rawSplit = if (!needsProcess) {
-                UltraHdrExifHelper.extractGainmapTail(jpegBytes)
-            } else {
-                null
-            }
 
             val finalBytes = if (needsProcess) {
                 val frameInfo = FrameExifInfo(
@@ -85,6 +80,8 @@ object PhotoStorage {
                 jpegBytes
             }
 
+            // Extract Ultra HDR / ProXDR Gainmap tail from finalBytes (works for BOTH raw passthrough AND framed/filtered outputs!)
+            val hdrSplit = UltraHdrExifHelper.extractGainmapTail(finalBytes)
             tempFile.writeBytes(finalBytes)
 
             // Write verified hardware EXIF metadata from TotalCaptureResult
@@ -136,9 +133,9 @@ object PhotoStorage {
             exif.setAttribute(ExifInterface.TAG_USER_COMMENT, comment)
             exif.saveAttributes()
 
-            // Preserve native Ultra HDR / ProXDR Gainmap on direct raw passthrough
-            val hasProXdr = if (rawSplit?.gainmapTail != null && studio.frame == FrameStyle.NONE) {
-                UltraHdrExifHelper.restoreGainmapAndFixMpf(tempFile, rawSplit.gainmapTail)
+            // Preserve native Ultra HDR / ProXDR Gainmap across ALL frames, filters, and signatures
+            val hasProXdr = if (hdrSplit.gainmapTail != null) {
+                UltraHdrExifHelper.restoreGainmapAndFixMpf(tempFile, hdrSplit.gainmapTail)
             } else {
                 false
             }

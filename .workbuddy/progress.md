@@ -42,6 +42,10 @@
   - 接入 Compose `BackHandler`：在全屏设置页或底部面板按系统返回/侧滑返回平滑退回取景页，不再退出桌面。
   - 修复自定义签名预览坐标：改用实际渲染文字宽高 + `LEFT/CENTER/RIGHT` 对齐方式与 `0.056f * shortEdge * scale` 字号，与成片像素级 1:1 对齐。
 
+- [x] **v1.3.0 全相框/全滤镜/全签名原生 ProXDR Gainmap 同步合成**：
+  - 在 `FilmPhotoProcessor` 中实现 Android 14+ 原生 `android.graphics.Gainmap` 空间对齐合成引擎：从 `JPEG_R` 解码提取硬件原装 Gainmap，同步旋正并精准贴合至相框内照片区域，相框边框填充精确计算的 `1.0x` 中性 SDR 纸面增益色，由原生 Skia/UltraHDR 编码器直接输出标准 `JPEG_R`。
+  - `PhotoStorage` 对所有成片（含基础相框、5 款原创自绘相框、胶卷滤镜、自定义签名）统一执行 Gainmap 尾段提取与 APP2 MPF 偏移修复，ColorOS 相册全场景稳定点亮 ProXDR。
+
 ## 后续可选演进方向
 - 支持外部 `.cube` 3D LUT 文件导入与管理
 - 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

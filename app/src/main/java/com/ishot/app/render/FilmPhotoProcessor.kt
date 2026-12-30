@@ -7,12 +7,16 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Gainmap
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
+import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -20,6 +24,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -52,9 +58,18 @@ object FilmPhotoProcessor {
             (studio.signature.enabled && studio.signature.text.isNotBlank())
     }
 
+    private data class FramedBitmapResult(
+        val bitmap: Bitmap,
+        val photoPlacement: RectF
+    )
+
+    private const val TAG = "iShotProcessor"
+
     /**
      * Applies film color grading, grain, vignette, selected frame, and custom signature.
-     * Returns newly encoded high-quality JPEG bytes (upright orientation already applied).
+     * Preserves Android 14+ Ultra HDR / ColorOS ProXDR Gainmap across ALL filters, frames, and signatures:
+     * - Photo region retains the authentic hardware Gainmap.
+     * - Frame borders stay at neutral 1.0x SDR paper luminance so borders never blow out in HDR.
      */
     fun processJpeg(
         context: Context,
@@ -66,6 +81,13 @@ object FilmPhotoProcessor {
         val opts = BitmapFactory.Options().apply { inMutable = true }
         val decoded = BitmapFactory.decodeByteArray(rawJpegBytes, 0, rawJpegBytes.size, opts)
             ?: return rawJpegBytes
+
+        // Extract authentic hardware Ultra HDR / ProXDR Gainmap before recycling decoded bitmap
+        val srcGainmap: Gainmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && decoded.hasGainmap()) {
+            decoded.gainmap
+        } else {
+            null
+        }
 
         val upright = applyOrientation(decoded, orientation)
         if (upright !== decoded) {
@@ -98,14 +120,18 @@ object FilmPhotoProcessor {
             drawVignette(photoCanvas, graded.width, graded.height, studio.filter.vignette)
         }
 
-        // Step 2: Compose frame (or keep full bleed)
-        val finalBitmap = if (studio.frame == FrameStyle.NONE) {
-            graded
+        // Step 2: Compose frame (recording exact photo rect for 1:1 Gainmap registration)
+        val framedResult = if (studio.frame == FrameStyle.NONE) {
+            FramedBitmapResult(
+                bitmap = graded,
+                photoPlacement = RectF(0f, 0f, graded.width.toFloat(), graded.height.toFloat())
+            )
         } else {
             val framed = composeFrame(graded, studio.frame, exifInfo)
             graded.recycle()
             framed
         }
+        val finalBitmap = framedResult.bitmap
 
         // Step 3: Overlay custom signature at user-configured position
         if (studio.signature.enabled && studio.signature.text.isNotBlank()) {
@@ -117,10 +143,119 @@ object FilmPhotoProcessor {
             )
         }
 
+        // Step 4: Re-attach spatially aligned hardware Gainmap so Android encodes a true Ultra HDR / ProXDR JPEG_R!
+        var composedGainmapBitmap: Bitmap? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && srcGainmap != null) {
+            runCatching {
+                val (newGainmap, gmBmp) = buildAlignedGainmap(
+                    srcGainmap = srcGainmap,
+                    orientation = orientation,
+                    finalWidth = finalBitmap.width,
+                    finalHeight = finalBitmap.height,
+                    photoPlacement = framedResult.photoPlacement
+                )
+                composedGainmapBitmap = gmBmp
+                finalBitmap.gainmap = newGainmap
+                Log.i(TAG, "Attached aligned ProXDR Gainmap (${gmBmp.width}x${gmBmp.height}) for frame=${studio.frame}")
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to compose ProXDR Gainmap: ${e.message}")
+            }
+        }
+
         val out = ByteArrayOutputStream()
         finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
         finalBitmap.recycle()
+        composedGainmapBitmap?.recycle()
         return out.toByteArray()
+    }
+
+    /**
+     * Builds a new Gainmap spatially aligned to [finalWidth]x[finalHeight]:
+     * - Background (frame border area) is filled with the exact neutral 1.0x gain code value
+     *   derived from the source Gainmap's ratioMin / ratioMax / gamma, so frame paper stays SDR.
+     * - The photo region receives the rotated authentic hardware Gainmap pixels.
+     */
+    private fun buildAlignedGainmap(
+        srcGainmap: Gainmap,
+        orientation: Int,
+        finalWidth: Int,
+        finalHeight: Int,
+        photoPlacement: RectF
+    ): Pair<Gainmap, Bitmap> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            throw UnsupportedOperationException("Gainmap requires API 34+")
+        }
+        val rawContents = srcGainmap.gainmapContents
+        val uprightGm = applyOrientation(rawContents, orientation)
+
+        val photoW = photoPlacement.width().coerceAtLeast(1f)
+        val photoH = photoPlacement.height().coerceAtLeast(1f)
+        val scaleX = uprightGm.width.toFloat() / photoW
+        val scaleY = uprightGm.height.toFloat() / photoH
+
+        val outGmW = (finalWidth * scaleX).roundToInt().coerceAtLeast(64)
+        val outGmH = (finalHeight * scaleY).roundToInt().coerceAtLeast(64)
+
+        val neutralColor = computeNeutralGainColor(srcGainmap)
+        val targetConfig = if (uprightGm.config == Bitmap.Config.ALPHA_8) {
+            Bitmap.Config.ALPHA_8
+        } else {
+            Bitmap.Config.ARGB_8888
+        }
+
+        val outGmBitmap = Bitmap.createBitmap(outGmW, outGmH, targetConfig)
+        val c = Canvas(outGmBitmap)
+        c.drawColor(neutralColor)
+
+        val dstRect = RectF(
+            photoPlacement.left * scaleX,
+            photoPlacement.top * scaleY,
+            photoPlacement.right * scaleX,
+            photoPlacement.bottom * scaleY
+        )
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        c.drawBitmap(uprightGm, Rect(0, 0, uprightGm.width, uprightGm.height), dstRect, paint)
+        if (uprightGm !== rawContents) {
+            uprightGm.recycle()
+        }
+
+        val newGainmap = Gainmap(outGmBitmap).apply {
+            val rMin = srcGainmap.ratioMin
+            val rMax = srcGainmap.ratioMax
+            val gam = srcGainmap.gamma
+            val epsSdr = srcGainmap.epsilonSdr
+            val epsHdr = srcGainmap.epsilonHdr
+            setRatioMin(rMin[0], rMin[1], rMin[2])
+            setRatioMax(rMax[0], rMax[1], rMax[2])
+            setGamma(gam[0], gam[1], gam[2])
+            setEpsilonSdr(epsSdr[0], epsSdr[1], epsSdr[2])
+            setEpsilonHdr(epsHdr[0], epsHdr[1], epsHdr[2])
+            displayRatioForFullHdr = srcGainmap.displayRatioForFullHdr
+            minDisplayRatioForHdrTransition = srcGainmap.minDisplayRatioForHdrTransition
+        }
+        return newGainmap to outGmBitmap
+    }
+
+    /**
+     * Computes the encoded pixel value representing a neutral 1.0x gain (log2(1.0) = 0)
+     * in the source Gainmap's transfer space so borders remain unaffected by HDR boost.
+     */
+    private fun computeNeutralGainColor(srcGainmap: Gainmap): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return Color.BLACK
+        val rMin = srcGainmap.ratioMin
+        val rMax = srcGainmap.ratioMax
+        val gam = srcGainmap.gamma
+        fun channelByte(idx: Int): Int {
+            val minLog = ln(rMin[idx].coerceAtLeast(0.0001f).toDouble())
+            val maxLog = ln(rMax[idx].coerceAtLeast(rMin[idx] + 0.0001f).toDouble())
+            val linear = ((0.0 - minLog) / (maxLog - minLog)).coerceIn(0.0, 1.0)
+            val encoded = linear.pow(gam[idx].toDouble().coerceAtLeast(0.01))
+            return (encoded * 255.0).roundToInt().coerceIn(0, 255)
+        }
+        val r = channelByte(0)
+        val g = channelByte(1)
+        val b = channelByte(2)
+        return Color.argb(r, r, g, b)
     }
 
     private fun drawFilmGrain(canvas: Canvas, width: Int, height: Int, amount: Float) {
@@ -176,13 +311,13 @@ object FilmPhotoProcessor {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
     }
 
-    private fun composeFrame(photo: Bitmap, style: FrameStyle, info: FrameExifInfo): Bitmap {
+    private fun composeFrame(photo: Bitmap, style: FrameStyle, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
 
         return when (style) {
-            FrameStyle.NONE -> photo
+            FrameStyle.NONE -> FramedBitmapResult(photo, RectF(0f, 0f, pw.toFloat(), ph.toFloat()))
 
             FrameStyle.GALLERY_WHITE -> {
                 val side = (shortEdge * 0.055f).roundToInt()
@@ -200,7 +335,7 @@ object FilmPhotoProcessor {
                     secondaryColor = Color.parseColor("#6E6E76"),
                     accentColor = Color.parseColor("#C87D28")
                 )
-                out
+                FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
             }
 
             FrameStyle.DARKROOM_BLACK -> {
@@ -211,7 +346,6 @@ object FilmPhotoProcessor {
                 val c = Canvas(out)
                 c.drawColor(Color.parseColor("#0D0D10"))
                 c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
-                // Fine 1px gallery hairline around photo
                 val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#2A2A32")
                     this.style = Paint.Style.STROKE
@@ -226,7 +360,7 @@ object FilmPhotoProcessor {
                     secondaryColor = Color.parseColor("#8A8A94"),
                     accentColor = Color.parseColor("#E69B3A")
                 )
-                out
+                FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
             }
 
             FrameStyle.FILM_35MM -> drawFilm35mmFrame(photo, info)
@@ -237,7 +371,7 @@ object FilmPhotoProcessor {
         }
     }
 
-    private fun drawFilm35mmFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+    private fun drawFilm35mmFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -296,14 +430,14 @@ object FilmPhotoProcessor {
         val botY = sprocketBand + ph + sprocketBand * 0.33f
         c.drawText("${info.modelName.uppercase(Locale.US)}  ·  ${info.eq35mm}MM  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}", sidePad.toFloat(), botY, amberPaint)
         c.drawText(dateStr, (sidePad + pw).toFloat(), botY, dimPaint)
-        return out
+        return FramedBitmapResult(out, RectF(sidePad.toFloat(), sprocketBand.toFloat(), (sidePad + pw).toFloat(), (sprocketBand + ph).toFloat()))
     }
 
     /**
      * Hand-drawn Medium Format 6x7 film gate rebate frame with iconic Hasselblad V-notches
      * and warm silver-gelatin cotton paper mount.
      */
-    private fun drawMediumFormat67Frame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+    private fun drawMediumFormat67Frame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -391,13 +525,13 @@ object FilmPhotoProcessor {
         val dateStr = SimpleDateFormat("yyyy / MM / dd", Locale.US).format(info.captureDate)
         c.drawText(specs, gateRight, row1Y, rightMeta)
         c.drawText("EDITION iSHOT  //  $dateStr", gateRight, row2Y, rightMeta)
-        return out
+        return FramedBitmapResult(out, RectF(photoLeft, photoTop, photoLeft + pw, photoTop + ph))
     }
 
     /**
      * Hand-drawn Darkroom Contact Sheet frame with red grease-pencil crop marks & lab codes.
      */
-    private fun drawContactSheetFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+    private fun drawContactSheetFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -473,13 +607,13 @@ object FilmPhotoProcessor {
         val botY2 = top + ph + bottom * 0.72f
         c.drawText("${info.modelName}  ·  ${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}", side.toFloat(), botY1, botTitle)
         c.drawText("EXP ${info.shutterText}  /  ISO ${info.isoText}  /  ${SimpleDateFormat("yyyy.MM.dd HH:mm", Locale.US).format(info.captureDate)}", side.toFloat(), botY2, botSub)
-        return out
+        return FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
     }
 
     /**
      * Hand-drawn 135 Color Reversal Slide Mount (Kodachrome/Fujichrome cardboard mount).
      */
-    private fun drawReversalSlideFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+    private fun drawReversalSlideFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -566,13 +700,13 @@ object FilmPhotoProcessor {
         val dateStamp = SimpleDateFormat("MMM dd ''yy", Locale.US).format(info.captureDate).uppercase(Locale.US)
         c.drawText("${info.modelName.uppercase(Locale.US)}  ·  $dateStamp", side.toFloat(), botY, stampPaint)
         c.drawText("${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}", (side + pw).toFloat(), botY, stampRight)
-        return out
+        return FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
     }
 
     /**
      * Hand-drawn Optical Depth-of-Field Scale frame inspired by precision Leica/Zeiss lens barrels.
      */
-    private fun drawOpticalScaleFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+    private fun drawOpticalScaleFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -638,7 +772,7 @@ object FilmPhotoProcessor {
             secondaryColor = Color.parseColor("#737069"),
             accentColor = Color.parseColor("#D94436")
         )
-        return out
+        return FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
     }
 
     private fun drawFooterMeta(

@@ -42,7 +42,7 @@ enum class FrameStyle(
     val subtitle: String,
     val category: FrameCategory
 ) {
-    NONE("无相框", "纯片 · 原生 ProXDR", FrameCategory.BASIC),
+    NONE("无相框", "纯片全画幅", FrameCategory.BASIC),
     GALLERY_WHITE("极简白边", "基础留白", FrameCategory.BASIC),
     DARKROOM_BLACK("暗房黑边", "基础暗框", FrameCategory.BASIC),
     FILM_35MM("35mm 齿孔", "自绘齿孔与双色边码", FrameCategory.ARTISAN),

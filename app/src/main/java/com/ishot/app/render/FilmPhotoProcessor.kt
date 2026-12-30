@@ -63,7 +63,8 @@ object FilmPhotoProcessor {
         exifInfo: FrameExifInfo
     ): ByteArray {
         val orientation = readExifOrientation(rawJpegBytes)
-        val decoded = BitmapFactory.decodeByteArray(rawJpegBytes, 0, rawJpegBytes.size)
+        val opts = BitmapFactory.Options().apply { inMutable = true }
+        val decoded = BitmapFactory.decodeByteArray(rawJpegBytes, 0, rawJpegBytes.size, opts)
             ?: return rawJpegBytes
 
         val upright = applyOrientation(decoded, orientation)
@@ -71,15 +72,24 @@ object FilmPhotoProcessor {
             decoded.recycle()
         }
 
-        // Step 1: Film LUT color matrix + grain + vignette on the photo itself
-        val graded = Bitmap.createBitmap(upright.width, upright.height, Bitmap.Config.ARGB_8888)
-        val photoCanvas = Canvas(graded)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        if (!studio.filter.isIdentity) {
-            paint.colorFilter = ColorMatrixColorFilter(FilmColorScience.buildColorMatrix(studio.filter))
+        // Step 1: Apply film color matrix, grain, and vignette with minimal allocations
+        val graded = if (!studio.filter.isIdentity) {
+            val target = Bitmap.createBitmap(upright.width, upright.height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(target)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(FilmColorScience.buildColorMatrix(studio.filter))
+            }
+            c.drawBitmap(upright, 0f, 0f, paint)
+            upright.recycle()
+            target
+        } else if (upright.isMutable) {
+            upright
+        } else {
+            val copy = upright.copy(Bitmap.Config.ARGB_8888, true)
+            upright.recycle()
+            copy
         }
-        photoCanvas.drawBitmap(upright, 0f, 0f, paint)
-        upright.recycle()
+        val photoCanvas = Canvas(graded)
 
         if (studio.filter.grain > 0.01f) {
             drawFilmGrain(photoCanvas, graded.width, graded.height, studio.filter.grain)

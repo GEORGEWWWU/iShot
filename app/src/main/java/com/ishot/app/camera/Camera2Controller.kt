@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -49,7 +50,8 @@ class Camera2Controller(private val context: Context) {
 
     companion object {
         private const val TAG = "iShotCamera2"
-        private const val TELEMETRY_INTERVAL_MS = 120L
+        private const val TELEMETRY_INTERVAL_MS = 280L
+        private const val ZOOM_COALESCE_MS = 16L
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -72,6 +74,11 @@ class Camera2Controller(private val context: Context) {
     private var isOpeningCamera: Boolean = false
     private var openedCameraId: String? = null
     private var sessionUsingProXdr: Boolean = false
+    private var optimalPreviewFpsRange: Range<Int>? = null
+    private val zoomUpdateScheduled = AtomicBoolean(false)
+
+    private val _isSleeping = MutableStateFlow(false)
+    val isSleeping: StateFlow<Boolean> = _isSleeping.asStateFlow()
 
     private var pendingImageDeferred: CompletableDeferred<ByteArray>? = null
     private var resetFocusRunnable: Runnable? = null
@@ -118,6 +125,7 @@ class Camera2Controller(private val context: Context) {
     fun start(surfaceTexture: SurfaceTexture) {
         ensureBackgroundThread()
         cameraHandler?.post {
+            _isSleeping.value = false
             if (previewSurfaceTexture === surfaceTexture && (cameraDevice != null || isOpeningCamera)) {
                 return@post
             }
@@ -127,8 +135,35 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    /**
+     * Powers down the camera sensor & ISP to prevent heating while idle or on Settings screen,
+     * keeping the TextureView SurfaceTexture reference ready for instant wake.
+     */
+    fun sleepCamera() {
+        cameraHandler?.post {
+            if (_isSleeping.value && cameraDevice == null) return@post
+            _isSleeping.value = true
+            closeCameraInternal()
+            Log.i(TAG, "Camera entered power-saving sleep mode")
+        }
+    }
+
+    fun wakeCamera() {
+        ensureBackgroundThread()
+        cameraHandler?.post {
+            if (!_isSleeping.value && (cameraDevice != null || isOpeningCamera)) return@post
+            _isSleeping.value = false
+            if (previewSurfaceTexture != null) {
+                closeCameraInternal()
+                openSelectedCamera()
+                Log.i(TAG, "Camera woke up from sleep mode")
+            }
+        }
+    }
+
     fun stop() {
         cameraHandler?.post {
+            _isSleeping.value = false
             previewSurfaceTexture = null
             closeCameraInternal()
         }
@@ -168,9 +203,16 @@ class Camera2Controller(private val context: Context) {
 
     fun setZoomRatio(ratio: Float) {
         val caps = _capabilities.value ?: return
-        val clamped = ratio.coerceIn(caps.zoomRange.lower, caps.zoomRange.upper)
+        val maxUsableZoom = caps.zoomRange.upper.coerceAtMost(15.0f)
+        val clamped = ratio.coerceIn(caps.zoomRange.lower, maxUsableZoom)
+        if (abs(_settings.value.zoomRatio - clamped) < 0.005f) return
         _settings.value = _settings.value.copy(zoomRatio = clamped)
-        cameraHandler?.post { updateRepeatingPreview() }
+        if (zoomUpdateScheduled.compareAndSet(false, true)) {
+            cameraHandler?.postDelayed({
+                zoomUpdateScheduled.set(false)
+                updateRepeatingPreview()
+            }, ZOOM_COALESCE_MS)
+        }
     }
 
     fun setProXdrEnabled(enabled: Boolean) {
@@ -579,6 +621,9 @@ class Camera2Controller(private val context: Context) {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
                 applyCommonControls(this, caps, _settings.value)
+                optimalPreviewFpsRange?.let { fps ->
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+                }
                 val region = activeAfRegion
                 if (region != null) {
                     set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
@@ -654,7 +699,7 @@ class Camera2Controller(private val context: Context) {
             val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: lensSpec.focalLengthMm
             val aperture = result.get(CaptureResult.LENS_APERTURE) ?: lensSpec.aperture
 
-            _telemetry.value = LiveTelemetry(
+            val newTelemetry = LiveTelemetry(
                 activePhysicalId = activePhysId,
                 iso = iso,
                 exposureTimeNs = expNs,
@@ -662,6 +707,9 @@ class Camera2Controller(private val context: Context) {
                 eq35mm = lensSpec.eq35mm,
                 aperture = aperture
             )
+            if (_telemetry.value != newTelemetry) {
+                _telemetry.value = newTelemetry
+            }
         }
     }
 
@@ -730,12 +778,24 @@ class Camera2Controller(private val context: Context) {
 
         val targetRatio = maxJpegSize.width.toDouble() / maxJpegSize.height.toDouble()
         val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList() ?: listOf(Size(1440, 1080))
+        // Pick 1440x1080 (exact 1:1 for 1080p phone width) to slash GPU/ISP heat & power by ~44%
         val previewSize = previewSizes
-            .filter { it.width <= 1920 && it.height <= 1440 }
+            .filter { it.width <= 1440 && it.height <= 1080 }
             .filter { abs((it.width.toDouble() / it.height.toDouble()) - targetRatio) < 0.03 }
             .maxByOrNull { it.width.toLong() * it.height.toLong() }
-            ?: previewSizes.firstOrNull { it.width <= 1920 }
+            ?: previewSizes
+                .filter { it.width <= 1920 && it.height <= 1440 }
+                .filter { abs((it.width.toDouble() / it.height.toDouble()) - targetRatio) < 0.03 }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: previewSizes.firstOrNull { it.width <= 1440 }
             ?: Size(1440, 1080)
+
+        // Cap preview FPS to 30fps adaptive range to prevent thermal throttling
+        val fpsRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList().orEmpty()
+        optimalPreviewFpsRange = fpsRanges
+            .filter { it.upper == 30 }
+            .minByOrNull { it.lower }
+            ?: fpsRanges.firstOrNull { it.upper <= 30 }
 
         val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: Range(100, 3200)
         val expRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)

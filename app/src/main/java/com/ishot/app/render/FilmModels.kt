@@ -78,9 +78,25 @@ data class SignatureConfig(
     val alpha: Float = 0.88f // 0.35f .. 1.0f
 )
 
+enum class AspectRatioMode(
+    val shortLabel: String,
+    val displayName: String,
+    /** Target width/height ratio in portrait viewfinder; null means full-screen fill */
+    val portraitRatio: Float?,
+    /** True when the viewfinder expands into top/bottom chrome and controls should go transparent */
+    val isExpanded: Boolean
+) {
+    RATIO_3_4("3:4", "3:4 标准", 3f / 4f, false),
+    RATIO_1_1("1:1", "1:1 方画幅", 1f, false),
+    RATIO_16_9("16:9", "16:9 宽幅", 9f / 16f, true),
+    RATIO_FULL("全屏", "全屏沉浸", null, true),
+    RATIO_CINEMA("2.39:1", "电影宽荧幕", 2.39f, false)
+}
+
 data class StudioConfig(
     val filter: FilmFilterParams = FilmFilterParams(),
     val frame: FrameStyle = FrameStyle.NONE,
+    val aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
     val signature: SignatureConfig = SignatureConfig(),
     val shutterSound: ShutterSoundStyle = ShutterSoundStyle.LEICA_M,
     val filmWindSoundEnabled: Boolean = false,

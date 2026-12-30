@@ -60,6 +60,7 @@ private enum class FilterAdjustParam(val label: String) {
 @Composable
 fun InlineFilmLookDock(
     studio: StudioConfig,
+    isTransparent: Boolean = false,
     onUpdateStudio: ((StudioConfig) -> StudioConfig) -> Unit,
     onTickHaptic: () -> Unit,
     onDone: () -> Unit
@@ -126,8 +127,13 @@ fun InlineFilmLookDock(
             ) {
                 FilmPreset.entries.forEach { preset ->
                     val selected = filter.preset == preset
+                    val itemBg = if (isTransparent) {
+                        if (selected) Color.Black.copy(alpha = 0.62f) else Color.Black.copy(alpha = 0.36f)
+                    } else {
+                        if (selected) iShotColors.ElevatedCard else iShotColors.DarkroomSurface
+                    }
                     Surface(
-                        color = if (selected) iShotColors.ElevatedCard else iShotColors.DarkroomSurface,
+                        color = itemBg,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(
                             if (selected) 1.2.dp else 0.6.dp,
@@ -283,8 +289,13 @@ fun InlineFilmLookDock(
             ) {
                 frames.forEach { style ->
                     val selected = studio.frame == style
+                    val itemBg = if (isTransparent) {
+                        if (selected) Color.Black.copy(alpha = 0.62f) else Color.Black.copy(alpha = 0.36f)
+                    } else {
+                        if (selected) iShotColors.ElevatedCard else iShotColors.DarkroomSurface
+                    }
                     Surface(
-                        color = if (selected) iShotColors.ElevatedCard else iShotColors.DarkroomSurface,
+                        color = itemBg,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(
                             if (selected) 1.2.dp else 0.6.dp,

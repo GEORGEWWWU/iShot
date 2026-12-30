@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         isActivityResumed.value = true
         orientationListener?.enable()
+        cameraController.validateLastSavedPhoto()
     }
 
     override fun onPause() {

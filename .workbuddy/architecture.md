@@ -9,6 +9,9 @@
 3. **直存系统相册**：使用 Android MediaStore API 写入 `DCIM/iShot`，无需手动选目录，无需申请宽泛存储权限。
 4. **真实 EXIF 元数据**：从 `TotalCaptureResult` 读取实际曝光时间、ISO、光圈、真实物理焦距、活跃物理镜头 ID 及拍摄时间，并在 LUT/相框合成后使用 `ExifInterface` 完整写回。
 
+## 版本号规范
+- 基准版本号为 `1.0.0`，以后每一次迭代更新严格按 `+0.0.1` 小版本步进（`1.0.1`、`1.0.2`……）。
+
 ## 技术栈
 - **语言**：Kotlin
 - **UI**：Jetpack Compose

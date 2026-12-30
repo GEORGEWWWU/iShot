@@ -1,9 +1,12 @@
 package com.ishot.app.camera
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.ImageFormat
+import android.provider.MediaStore
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -116,6 +119,61 @@ class Camera2Controller(private val context: Context) {
         val updated = transform(_studioConfig.value)
         _studioConfig.value = updated
         settingsStore.saveStudioConfig(updated)
+    }
+
+    /**
+     * Checks whether the cached thumbnail's MediaStore URI still exists (not deleted in system gallery).
+     * If deleted, automatically loads the newest remaining photo in DCIM/iShot or clears to null.
+     */
+    fun validateLastSavedPhoto() {
+        ioScope.launch {
+            val current = _lastSavedPhoto.value
+            val resolver = context.contentResolver
+            if (current != null) {
+                val stillExists = runCatching {
+                    resolver.query(current.uri, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { c ->
+                        c.moveToFirst()
+                    } ?: false
+                }.getOrDefault(false)
+                if (stillExists) return@launch
+            }
+
+            // Current photo was deleted (or not yet loaded); query newest valid image in DCIM/iShot
+            val latest = runCatching {
+                val projection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.WIDTH,
+                    MediaStore.Images.Media.HEIGHT
+                )
+                val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+                val args = arrayOf("%DCIM/iShot%")
+                val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                resolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, args, sort)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        val name = cursor.getString(1) ?: "iShot.jpg"
+                        val w = cursor.getInt(2)
+                        val h = cursor.getInt(3)
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        val thumb = resolver.openInputStream(uri)?.use { stream ->
+                            val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
+                            BitmapFactory.decodeStream(stream, null, opts)
+                        }
+                        SavedPhotoResult(
+                            uri = uri,
+                            displayName = name,
+                            width = w,
+                            height = h,
+                            exifSummary = "",
+                            thumbnail = thumb
+                        )
+                    } else null
+                }
+            }.getOrNull()
+
+            _lastSavedPhoto.value = latest
+        }
     }
 
     fun updateDeviceOrientation(orientationDegrees: Int) {
@@ -327,7 +385,7 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    fun takePhoto() {
+    fun takePhoto(screenPortraitAspect: Float = 9f / 19.8f) {
         if (_isCapturing.value) return
         cameraHandler?.post {
             val device = cameraDevice ?: return@post
@@ -370,8 +428,8 @@ class Camera2Controller(private val context: Context) {
                 val requests = if (canDualBracket && baseIso != null && baseExpNs != null) {
                     val clampedIso = baseIso.coerceIn(caps.isoRange.lower, caps.isoRange.upper)
                     val clampedBaseExp = baseExpNs.coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
-                    // Hardware underexposure frame: ~2.32 stops faster shutter (5.0x less light) at identical ISO
-                    val underExpNs = (clampedBaseExp / 5L).coerceIn(caps.exposureTimeRangeNs.lower, clampedBaseExp)
+                    // Hardware underexposure frame: ~2.8 stops faster shutter (7.0x less light) at identical ISO
+                    val underExpNs = (clampedBaseExp / 7L).coerceIn(caps.exposureTimeRangeNs.lower, clampedBaseExp)
 
                     val baseReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(reader.surface)
@@ -473,7 +531,8 @@ class Camera2Controller(private val context: Context) {
                             underExposedResult = underResult,
                             capabilities = caps,
                             settings = captureSettings,
-                            studio = captureStudio
+                            studio = captureStudio,
+                            screenPortraitAspect = screenPortraitAspect
                         )
                         _lastSavedPhoto.value = saved
                         _statusMessage.value = "已保存至 DCIM/iShot"
@@ -883,10 +942,13 @@ class Camera2Controller(private val context: Context) {
         }
 
         val zoomPresets = if (facing == LensFacingMode.BACK) {
+            val mainEq = defaultLensSpec.eq35mm.takeIf { it > 0 } ?: 24
+            val uwEq = physicalMap.values.minByOrNull { it.eq35mm }?.eq35mm?.takeIf { it in 10 until mainEq } ?: 15
+            val teleEq = physicalMap.values.maxByOrNull { it.eq35mm }?.eq35mm?.takeIf { it > mainEq + 10 } ?: 73
             buildList {
-                if (zoomRange.lower <= 0.65f) add(ZoomPreset(0.6f, "0.6x"))
-                add(ZoomPreset(1.0f, "1x"))
-                if (zoomRange.upper >= 3.0f) add(ZoomPreset(3.0f, "3x"))
+                if (zoomRange.lower <= 0.65f) add(ZoomPreset(0.6f, "${uwEq}mm"))
+                add(ZoomPreset(1.0f, "${mainEq}mm"))
+                if (zoomRange.upper >= 3.0f) add(ZoomPreset(3.0f, "${teleEq}mm"))
             }
         } else {
             emptyList()

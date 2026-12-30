@@ -2,6 +2,7 @@ package com.ishot.app.storage
 
 import android.content.Context
 import com.ishot.app.audio.ShutterSoundStyle
+import com.ishot.app.render.AspectRatioMode
 import com.ishot.app.render.FilmFilterParams
 import com.ishot.app.render.FilmPreset
 import com.ishot.app.render.FrameStyle
@@ -19,6 +20,9 @@ class SettingsStore(context: Context) {
 
         val frameName = prefs.getString(KEY_FRAME_STYLE, FrameStyle.NONE.name)
         val frame = runCatching { FrameStyle.valueOf(frameName ?: "") }.getOrDefault(FrameStyle.NONE)
+
+        val aspectName = prefs.getString(KEY_ASPECT_RATIO, AspectRatioMode.RATIO_3_4.name)
+        val aspect = runCatching { AspectRatioMode.valueOf(aspectName ?: "") }.getOrDefault(AspectRatioMode.RATIO_3_4)
 
         val fontName = prefs.getString(KEY_SIG_FONT, SignatureFont.SACRAMENTO.name)
         val font = runCatching { SignatureFont.valueOf(fontName ?: "") }.getOrDefault(SignatureFont.SACRAMENTO)
@@ -38,6 +42,7 @@ class SettingsStore(context: Context) {
                 warmth = prefs.getFloat(KEY_FILM_WARMTH, 0.0f)
             ),
             frame = frame,
+            aspectRatio = aspect,
             signature = SignatureConfig(
                 enabled = prefs.getBoolean(KEY_SIG_ENABLED, false),
                 text = prefs.getString(KEY_SIG_TEXT, "Shot on iShot") ?: "Shot on iShot",
@@ -63,6 +68,7 @@ class SettingsStore(context: Context) {
             .putFloat(KEY_FILM_VIGNETTE, config.filter.vignette)
             .putFloat(KEY_FILM_WARMTH, config.filter.warmth)
             .putString(KEY_FRAME_STYLE, config.frame.name)
+            .putString(KEY_ASPECT_RATIO, config.aspectRatio.name)
             .putBoolean(KEY_SIG_ENABLED, config.signature.enabled)
             .putString(KEY_SIG_TEXT, config.signature.text)
             .putString(KEY_SIG_FONT, config.signature.font.name)
@@ -91,6 +97,7 @@ class SettingsStore(context: Context) {
         private const val KEY_FILM_VIGNETTE = "film_vignette"
         private const val KEY_FILM_WARMTH = "film_warmth"
         private const val KEY_FRAME_STYLE = "frame_style"
+        private const val KEY_ASPECT_RATIO = "aspect_ratio"
         private const val KEY_SIG_ENABLED = "sig_enabled"
         private const val KEY_SIG_TEXT = "sig_text"
         private const val KEY_SIG_FONT = "sig_font"

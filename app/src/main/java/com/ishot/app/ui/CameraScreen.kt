@@ -2,6 +2,7 @@ package com.ishot.app.ui
 
 import android.content.Intent
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.os.Build
@@ -82,6 +83,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -96,6 +98,7 @@ import com.ishot.app.camera.CaptureSettings
 import com.ishot.app.camera.ExposureMode
 import com.ishot.app.camera.ExposureScales
 import com.ishot.app.camera.LensFacingMode
+import com.ishot.app.render.AspectRatioMode
 import com.ishot.app.render.FilmColorScience
 import com.ishot.app.render.FilmPhotoProcessor
 import com.ishot.app.render.FrameStyle
@@ -110,6 +113,48 @@ private enum class BottomDockMode { SHUTTER, EXPOSURE, FILM_LOOK }
 private enum class ExposureSubTab { ISO, SHUTTER }
 
 private const val IDLE_SLEEP_TIMEOUT_MS = 45_000L
+
+/**
+ * Formats camera zoom ratio into authentic 35mm equivalent focal length (e.g. 15mm, 24mm, 50mm, 73mm).
+ */
+private fun formatFocalMm(zoomRatio: Float, baseEq35mm: Int = 24): String {
+    val mm = when {
+        abs(zoomRatio - 0.6f) < 0.04f -> 15
+        abs(zoomRatio - 1.0f) < 0.04f -> baseEq35mm
+        abs(zoomRatio - 3.0f) < 0.08f -> 73
+        else -> (baseEq35mm * zoomRatio).roundToInt().coerceAtLeast(12)
+    }
+    return "${mm}mm"
+}
+
+/**
+ * Applies a lossless center-crop transform matrix to TextureView so the 3:4 camera buffer
+ * fills any AspectRatioMode (1:1, 3:4, 16:9, Full, 2.39:1) without stretching or distortion.
+ */
+private fun applyCenterCropTransform(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    bufferPortraitRatio: Float = 3f / 4f
+) {
+    if (viewWidth <= 0 || viewHeight <= 0) return
+    val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
+    val scaleX: Float
+    val scaleY: Float
+    if (viewRatio > bufferPortraitRatio) {
+        // Container is wider than 3:4 (e.g. 1:1 or 2.39:1) -> match width, expand height
+        scaleX = 1f
+        scaleY = viewRatio / bufferPortraitRatio
+    } else {
+        // Container is taller than 3:4 (e.g. 16:9 or Full) -> match height, expand width
+        scaleX = bufferPortraitRatio / viewRatio
+        scaleY = 1f
+    }
+    val matrix = Matrix().apply {
+        setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
+    }
+    textureView.setTransform(matrix)
+}
 
 @Composable
 fun CameraScreen(
@@ -128,6 +173,7 @@ fun CameraScreen(
     val lastSavedPhoto by controller.lastSavedPhoto.collectAsState()
     val statusMessage by controller.statusMessage.collectAsState()
 
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var activeSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
     var previewBoxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -135,17 +181,14 @@ fun CameraScreen(
     var showShutterBlink by remember { mutableStateOf(false) }
     var shutterPressedAnim by remember { mutableStateOf(false) }
 
-    // Zero-occlusion bottom dock state + dedicated full-screen settings page
     var dockMode by remember { mutableStateOf(BottomDockMode.SHUTTER) }
     var exposureSubTab by remember { mutableStateOf(ExposureSubTab.ISO) }
     var showSettingsPage by remember { mutableStateOf(false) }
+    var showAspectBar by remember { mutableStateOf(false) }
 
-    // Smooth zoom ruler & transient zoom HUD
     var showZoomRuler by remember { mutableStateOf(false) }
     var lastZoomInteractionMs by remember { mutableLongStateOf(0L) }
     var lastZoomHapticNotch by remember { mutableStateOf(-1) }
-
-    // Auto-sleep idle tracker
     var lastUserActivityMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     var showProbeDialog by remember { mutableStateOf(false) }
@@ -156,11 +199,23 @@ fun CameraScreen(
     val latestCaps by rememberUpdatedState(capabilities)
     val latestHaptics by rememberUpdatedState(studio.hapticsEnabled)
 
-    // System back gesture/button handling: navigate back inside app instead of exiting to launcher
+    val screenPortraitAspect = if (rootSize.width > 0 && rootSize.height > 0) {
+        rootSize.width.toFloat() / rootSize.height.toFloat()
+    } else {
+        9f / 19.8f
+    }
+
+    // Transparent overlay chrome when aspect ratio expands into full/16:9 screen space
+    val isTransparentChrome = studio.aspectRatio.isExpanded
+
+    // System back navigation
     BackHandler(enabled = showSettingsPage) {
         showSettingsPage = false
     }
-    BackHandler(enabled = !showSettingsPage && dockMode != BottomDockMode.SHUTTER) {
+    BackHandler(enabled = !showSettingsPage && showAspectBar) {
+        showAspectBar = false
+    }
+    BackHandler(enabled = !showSettingsPage && !showAspectBar && dockMode != BottomDockMode.SHUTTER) {
         dockMode = BottomDockMode.SHUTTER
     }
 
@@ -177,7 +232,6 @@ fun CameraScreen(
         val clamped = targetRatio.coerceIn(caps.zoomRange.lower, maxZoom)
         controller.setZoomRatio(clamped)
 
-        // Subtle mechanical detent haptic when crossing optical lens switch boundaries
         val notches = floatArrayOf(0.6f, 1.0f, 2.0f, 3.0f, 6.0f, 10.0f)
         val hitIdx = notches.indexOfFirst { abs(clamped - it) < 0.045f }
         if (hitIdx != -1 && hitIdx != lastZoomHapticNotch) {
@@ -190,7 +244,6 @@ fun CameraScreen(
         touchActivity()
     }
 
-    // Bind Camera2 lifecycle
     LaunchedEffect(isActive, activeSurfaceTexture) {
         val st = activeSurfaceTexture
         if (isActive && st != null && !showSettingsPage) {
@@ -200,7 +253,6 @@ fun CameraScreen(
         }
     }
 
-    // Immediately power down camera sensor when entering full-screen SettingsPage, wake on return
     LaunchedEffect(showSettingsPage, isActive) {
         if (!isActive) return@LaunchedEffect
         if (showSettingsPage) {
@@ -211,7 +263,6 @@ fun CameraScreen(
         }
     }
 
-    // Thermal-saving idle auto-sleep after 45 seconds of inactivity
     LaunchedEffect(lastUserActivityMs, showSettingsPage, isActive, isCapturing, isDeveloping) {
         if (!isActive || showSettingsPage || isCapturing || isDeveloping) return@LaunchedEffect
         delay(IDLE_SLEEP_TIMEOUT_MS)
@@ -220,7 +271,6 @@ fun CameraScreen(
         }
     }
 
-    // Auto-collapse expanded zoom ruler 1.5s after last drag/pinch
     LaunchedEffect(lastZoomInteractionMs, showZoomRuler) {
         if (showZoomRuler && lastZoomInteractionMs > 0L) {
             delay(1500)
@@ -238,9 +288,9 @@ fun CameraScreen(
     }
 
     LaunchedEffect(lastSavedPhoto?.savedAtMs) {
-        if (lastSavedPhoto != null) {
+        if (lastSavedPhoto != null && lastSavedPhoto?.exifSummary?.isNotBlank() == true) {
             showSavedToast = true
-            delay(2600)
+            delay(3200)
             showSavedToast = false
         }
     }
@@ -259,14 +309,300 @@ fun CameraScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(iShotColors.ObsidianBlack)
+            .onSizeChanged { rootSize = it }
     ) {
+        // =========================================================================
+        // LAYER 0: Adaptive Multi-Aspect Optical Viewfinder
+        // - For 3:4 / 1:1 / 2.39:1: sits cleanly between top bar and bottom dock
+        // - For 16:9 / Full: expands behind transparent top & bottom controls!
+        // =========================================================================
+        val viewfinderContainerMod = when (studio.aspectRatio) {
+            AspectRatioMode.RATIO_FULL -> Modifier.fillMaxSize()
+            AspectRatioMode.RATIO_16_9 -> Modifier
+                .fillMaxWidth()
+                .aspectRatio(9f / 16f)
+                .align(Alignment.Center)
+            AspectRatioMode.RATIO_3_4 -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 52.dp)
+                .aspectRatio(3f / 4f)
+                .align(Alignment.TopCenter)
+            AspectRatioMode.RATIO_1_1 -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 74.dp)
+                .aspectRatio(1f)
+                .align(Alignment.TopCenter)
+            AspectRatioMode.RATIO_CINEMA -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 156.dp)
+                .aspectRatio(2.39f)
+                .align(Alignment.TopCenter)
+        }
+
+        Box(
+            modifier = viewfinderContainerMod
+                .clip(if (studio.aspectRatio == AspectRatioMode.RATIO_FULL) RoundedCornerShape(0.dp) else RoundedCornerShape(3.dp))
+                .background(Color.Black)
+                .onSizeChanged { previewBoxSize = it }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, _, zoom, _ ->
+                        if (abs(zoom - 1f) > 0.002f && latestCaps?.facing == LensFacingMode.BACK) {
+                            showZoomRuler = true
+                            applyZoomWithNotchHaptic(latestZoom * zoom)
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        touchActivity()
+                        showAspectBar = false
+                        if (isSleeping) return@detectTapGestures
+                        if (previewBoxSize.width > 0 && previewBoxSize.height > 0) {
+                            focusTapOffset = offset
+                            feedbackEngine.triggerTickHaptic(latestHaptics)
+                            val nx = offset.x / previewBoxSize.width.toFloat()
+                            val ny = offset.y / previewBoxSize.height.toFloat()
+                            controller.tapToFocus(nx, ny)
+                        }
+                    }
+                }
+        ) {
+            val colorMatrix = remember(studio.filter) {
+                FilmColorScience.buildColorMatrix(studio.filter)
+            }
+
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                applyCenterCropTransform(this@apply, width, height)
+                                activeSurfaceTexture = surface
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                applyCenterCropTransform(this@apply, width, height)
+                            }
+
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                activeSurfaceTexture = null
+                                controller.stop()
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        }
+                    }
+                },
+                update = { view ->
+                    applyCenterCropTransform(view, view.width, view.height)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        if (studio.filter.isIdentity) {
+                            view.setRenderEffect(null)
+                        } else {
+                            view.setRenderEffect(
+                                RenderEffect.createColorFilterEffect(
+                                    ColorMatrixColorFilter(colorMatrix)
+                                )
+                            )
+                        }
+                    }
+                }
+            )
+
+            // Vignette & rule-of-thirds grid overlay
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (studio.filter.vignette > 0.02f) {
+                    val radius = size.maxDimension * 0.78f
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            0.52f to Color.Transparent,
+                            1.0f to Color.Black.copy(alpha = (studio.filter.vignette * 0.65f).coerceIn(0f, 0.72f)),
+                            center = center,
+                            radius = radius
+                        )
+                    )
+                }
+                if (studio.showGrid) {
+                    val gridColor = Color.White.copy(alpha = 0.22f)
+                    val w = size.width
+                    val h = size.height
+                    drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), strokeWidth = 1f)
+                }
+            }
+
+            // 1:1 exact live signature placement guide
+            if (studio.signature.enabled && studio.signature.text.isNotBlank() && previewBoxSize.width > 0) {
+                val sig = studio.signature
+                val tf = remember(sig.font) { FilmPhotoProcessor.loadSignatureTypeface(context, sig.font) }
+                val w = previewBoxSize.width.toFloat()
+                val h = previewBoxSize.height.toFloat()
+                val shortEdge = minOf(w, h)
+                val densityLocal = LocalDensity.current
+                val scaledSp = with(densityLocal) {
+                    (shortEdge * 0.056f * sig.scale.coerceIn(0.6f, 1.8f)).toSp()
+                }
+                val normX = (sig.anchor.baseX + sig.offsetX).coerceIn(0.06f, 0.94f)
+                val normY = (sig.anchor.baseY + sig.offsetY).coerceIn(0.06f, 0.95f)
+                val margin = w * 0.04f
+                val tw = sigTextSize.width.toFloat()
+                val th = sigTextSize.height.toFloat()
+                val anchorPx = w * normX
+                val drawX = when (sig.anchor) {
+                    SignatureAnchor.BOTTOM_LEFT, SignatureAnchor.TOP_LEFT ->
+                        anchorPx.coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                    SignatureAnchor.BOTTOM_RIGHT, SignatureAnchor.TOP_RIGHT ->
+                        (anchorPx - tw).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                    SignatureAnchor.BOTTOM_CENTER ->
+                        (anchorPx - tw / 2f).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                }
+                val drawY = (h * normY - th * 0.80f)
+                    .coerceIn(margin * 0.5f, (h - th - margin * 0.5f).coerceAtLeast(0f))
+
+                Text(
+                    text = sig.text,
+                    maxLines = 1,
+                    style = TextStyle(
+                        fontFamily = FontFamily(tf),
+                        fontSize = scaledSp,
+                        color = iShotColors.SilverCream.copy(alpha = (sig.alpha * 0.88f).coerceIn(0.30f, 0.95f))
+                    ),
+                    modifier = Modifier
+                        .onSizeChanged { sigTextSize = it }
+                        .offset { IntOffset(drawX.roundToInt(), drawY.roundToInt()) }
+                )
+            }
+
+            // Corner-bracket focus reticle
+            val density = LocalDensity.current
+            val tap = focusTapOffset
+            if (tap != null) {
+                val boxPx = with(density) { 64.dp.toPx() }
+                Canvas(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (tap.x - boxPx / 2f).roundToInt(),
+                                (tap.y - boxPx / 2f).roundToInt()
+                            )
+                        }
+                        .size(64.dp)
+                ) {
+                    val arm = 14.dp.toPx()
+                    val stroke = 1.6.dp.toPx()
+                    val c = iShotColors.FilmAmber
+                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), stroke)
+                    drawLine(c, Offset(0f, 0f), Offset(0f, arm), stroke)
+                    drawLine(c, Offset(size.width - arm, 0f), Offset(size.width, 0f), stroke)
+                    drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), stroke)
+                    drawLine(c, Offset(0f, size.height - arm), Offset(0f, size.height), stroke)
+                    drawLine(c, Offset(0f, size.height), Offset(arm, size.height), stroke)
+                    drawLine(c, Offset(size.width - arm, size.height), Offset(size.width, size.height), stroke)
+                    drawLine(c, Offset(size.width, size.height - arm), Offset(size.width, size.height), stroke)
+                }
+            }
+
+            // Transient focal-length badge while zooming (pure focal length e.g. "50mm")
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showZoomRuler && !isSleeping,
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(260)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (studio.aspectRatio == AspectRatioMode.RATIO_FULL) 92.dp else 12.dp)
+            ) {
+                Surface(
+                    color = iShotColors.ObsidianBlack.copy(alpha = 0.68f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.5.dp, iShotColors.HairlineBorder)
+                ) {
+                    Text(
+                        text = formatFocalMm(settings.zoomRatio, capabilities?.defaultLensSpec?.eq35mm ?: 24),
+                        color = iShotColors.FilmAmber,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Optical shutter blackout blink
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showShutterBlink,
+                enter = fadeIn(tween(40)),
+                exit = fadeOut(tween(115)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.88f)))
+            }
+
+            // Thermal-saving auto-sleep curtain
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isSleeping && !showSettingsPage,
+                enter = fadeIn(tween(280)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(iShotColors.ObsidianBlack.copy(alpha = 0.90f))
+                        .clickable { touchActivity() }
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(iShotColors.FilmAmber.copy(alpha = 0.7f))
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("镜头已自动休眠降温", color = iShotColors.SilverCream, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text("轻触取景框瞬间唤醒", color = iShotColors.SecondaryAsh, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // LAYER 1: Top Chrome (Becomes fully transparent over 16:9 & Full viewfinders!)
+        // =========================================================================
+        val topBgModifier = if (isTransparentChrome) {
+            Modifier.background(
+                Brush.verticalGradient(
+                    0f to Color.Black.copy(alpha = 0.45f),
+                    1f to Color.Transparent
+                )
+            )
+        } else {
+            Modifier.background(Color.Transparent)
+        }
+
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .then(topBgModifier)
                 .statusBarsPadding()
-                .navigationBarsPadding()
         ) {
-            // 1. Minimalist Top Bar (Pure status + sole Settings entry)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -292,14 +628,14 @@ fun CameraScreen(
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = studio.filter.preset.displayName,
-                        color = iShotColors.SecondaryAsh,
+                        color = if (isTransparentChrome) iShotColors.SilverCream.copy(alpha = 0.78f) else iShotColors.SecondaryAsh,
                         fontSize = 11.sp
                     )
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (capabilities?.supportsUltraHdr == true && settings.proXdrEnabled) {
                         Text(
@@ -310,22 +646,38 @@ fun CameraScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    if (settings.exposureMode == ExposureMode.MANUAL) {
+                    // Aspect ratio selector pill (3:4 / 1:1 / 16:9 / 2.39:1 / 全屏)
+                    Surface(
+                        color = if (isTransparentChrome) Color.Black.copy(alpha = 0.42f) else iShotColors.ElevatedCard,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            0.5.dp,
+                            if (showAspectBar) iShotColors.FilmAmber else iShotColors.HairlineBorder
+                        ),
+                        modifier = Modifier.clickable {
+                            touchActivity()
+                            feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                            showAspectBar = !showAspectBar
+                        }
+                    ) {
                         Text(
-                            text = "M",
-                            color = iShotColors.ShutterCrimson,
+                            text = studio.aspectRatio.shortLabel,
+                            color = if (showAspectBar) iShotColors.FilmAmber else iShotColors.SilverCream,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
+
+                    // Sole Settings page trigger
                     Surface(
-                        color = iShotColors.ElevatedCard,
+                        color = if (isTransparentChrome) Color.Black.copy(alpha = 0.42f) else iShotColors.ElevatedCard,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
                         modifier = Modifier.clickable {
                             touchActivity()
                             feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                            showAspectBar = false
                             dockMode = BottomDockMode.SHUTTER
                             showSettingsPage = true
                         }
@@ -340,414 +692,190 @@ fun CameraScreen(
                 }
             }
 
-            // 2. Hero 3:4 Optical Viewfinder — NEVER OCCLUDED by any control panel!
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(3f / 4f)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black)
-                    .onSizeChanged { previewBoxSize = it }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            if (abs(zoom - 1f) > 0.002f && latestCaps?.facing == LensFacingMode.BACK) {
-                                showZoomRuler = true
-                                applyZoomWithNotchHaptic(latestZoom * zoom)
-                            }
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            touchActivity()
-                            if (isSleeping) return@detectTapGestures
-                            if (previewBoxSize.width > 0 && previewBoxSize.height > 0) {
-                                focusTapOffset = offset
-                                feedbackEngine.triggerTickHaptic(latestHaptics)
-                                val nx = offset.x / previewBoxSize.width.toFloat()
-                                val ny = offset.y / previewBoxSize.height.toFloat()
-                                controller.tapToFocus(nx, ny)
-                            }
-                        }
-                    }
+            // Transient compact aspect-ratio picker strip directly under top bar
+            AnimatedVisibility(
+                visible = showAspectBar,
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(120))
             ) {
-                val colorMatrix = remember(studio.filter) {
-                    FilmColorScience.buildColorMatrix(studio.filter)
-                }
-
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    surface: SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                    activeSurfaceTexture = surface
-                                }
-
-                                override fun onSurfaceTextureSizeChanged(
-                                    surface: SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) = Unit
-
-                                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                                    activeSurfaceTexture = null
-                                    controller.stop()
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
-                            }
-                        }
-                    },
-                    update = { view ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            if (studio.filter.isIdentity) {
-                                view.setRenderEffect(null)
-                            } else {
-                                view.setRenderEffect(
-                                    RenderEffect.createColorFilterEffect(
-                                        ColorMatrixColorFilter(colorMatrix)
-                                    )
-                                )
-                            }
-                        }
-                    }
-                )
-
-                // Vignette & rule-of-thirds grid overlay
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (studio.filter.vignette > 0.02f) {
-                        val radius = size.maxDimension * 0.78f
-                        drawRect(
-                            brush = Brush.radialGradient(
-                                0.52f to Color.Transparent,
-                                1.0f to Color.Black.copy(alpha = (studio.filter.vignette * 0.65f).coerceIn(0f, 0.72f)),
-                                center = center,
-                                radius = radius
-                            )
-                        )
-                    }
-                    if (studio.showGrid) {
-                        val gridColor = Color.White.copy(alpha = 0.22f)
-                        val w = size.width
-                        val h = size.height
-                        drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1f)
-                        drawLine(gridColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), strokeWidth = 1f)
-                        drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1f)
-                        drawLine(gridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), strokeWidth = 1f)
-                    }
-                }
-
-                // Live signature placement guide — matches FilmPhotoProcessor.drawSignature 1:1
-                if (studio.signature.enabled && studio.signature.text.isNotBlank() && previewBoxSize.width > 0) {
-                    val sig = studio.signature
-                    val tf = remember(sig.font) { FilmPhotoProcessor.loadSignatureTypeface(context, sig.font) }
-                    val w = previewBoxSize.width.toFloat()
-                    val h = previewBoxSize.height.toFloat()
-                    val shortEdge = minOf(w, h)
-                    val densityLocal = LocalDensity.current
-                    val scaledSp = with(densityLocal) {
-                        (shortEdge * 0.056f * sig.scale.coerceIn(0.6f, 1.8f)).toSp()
-                    }
-                    val normX = (sig.anchor.baseX + sig.offsetX).coerceIn(0.06f, 0.94f)
-                    val normY = (sig.anchor.baseY + sig.offsetY).coerceIn(0.06f, 0.95f)
-                    val margin = w * 0.04f
-                    val tw = sigTextSize.width.toFloat()
-                    val th = sigTextSize.height.toFloat()
-                    val anchorPx = w * normX
-                    val drawX = when (sig.anchor) {
-                        SignatureAnchor.BOTTOM_LEFT, SignatureAnchor.TOP_LEFT ->
-                            anchorPx.coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
-                        SignatureAnchor.BOTTOM_RIGHT, SignatureAnchor.TOP_RIGHT ->
-                            (anchorPx - tw).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
-                        SignatureAnchor.BOTTOM_CENTER ->
-                            (anchorPx - tw / 2f).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
-                    }
-                    val drawY = (h * normY - th * 0.80f)
-                        .coerceIn(margin * 0.5f, (h - th - margin * 0.5f).coerceAtLeast(0f))
-
-                    Text(
-                        text = sig.text,
-                        maxLines = 1,
-                        style = TextStyle(
-                            fontFamily = FontFamily(tf),
-                            fontSize = scaledSp,
-                            color = iShotColors.SilverCream.copy(alpha = (sig.alpha * 0.88f).coerceIn(0.30f, 0.95f))
-                        ),
-                        modifier = Modifier
-                            .onSizeChanged { sigTextSize = it }
-                            .offset { IntOffset(drawX.roundToInt(), drawY.roundToInt()) }
-                    )
-                }
-
-                // Corner-bracket focus reticle
-                val density = LocalDensity.current
-                val tap = focusTapOffset
-                if (tap != null) {
-                    val boxPx = with(density) { 64.dp.toPx() }
-                    Canvas(
-                        modifier = Modifier
-                            .offset {
-                                IntOffset(
-                                    (tap.x - boxPx / 2f).roundToInt(),
-                                    (tap.y - boxPx / 2f).roundToInt()
-                                )
-                            }
-                            .size(64.dp)
-                    ) {
-                        val arm = 14.dp.toPx()
-                        val stroke = 1.6.dp.toPx()
-                        val c = iShotColors.FilmAmber
-                        drawLine(c, Offset(0f, 0f), Offset(arm, 0f), stroke)
-                        drawLine(c, Offset(0f, 0f), Offset(0f, arm), stroke)
-                        drawLine(c, Offset(size.width - arm, 0f), Offset(size.width, 0f), stroke)
-                        drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), stroke)
-                        drawLine(c, Offset(0f, size.height - arm), Offset(0f, size.height), stroke)
-                        drawLine(c, Offset(0f, size.height), Offset(arm, size.height), stroke)
-                        drawLine(c, Offset(size.width - arm, size.height), Offset(size.width, size.height), stroke)
-                        drawLine(c, Offset(size.width, size.height - arm), Offset(size.width, size.height), stroke)
-                    }
-                }
-
-                // Transient optical zoom badge while zooming (shows live eq35mm + seamless physical lens)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showZoomRuler && !isSleeping,
-                    enter = fadeIn(tween(120)),
-                    exit = fadeOut(tween(260)),
+                Row(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val eqDisplay = (24f * settings.zoomRatio).roundToInt()
-                    Surface(
-                        color = iShotColors.ObsidianBlack.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(0.5.dp, iShotColors.HairlineBorder)
-                    ) {
-                        Text(
-                            text = "${"%.1f".format(settings.zoomRatio)}x · ${eqDisplay}mm",
-                            color = iShotColors.FilmAmber,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-
-                // Shutter curtain blackout blink
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showShutterBlink,
-                    enter = fadeIn(tween(40)),
-                    exit = fadeOut(tween(115)),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.88f)))
-                }
-
-                // Auto-sleep thermal-saving curtain
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = isSleeping && !showSettingsPage,
-                    enter = fadeIn(tween(280)),
-                    exit = fadeOut(tween(180)),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(iShotColors.ObsidianBlack.copy(alpha = 0.90f))
-                            .clickable { touchActivity() }
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(iShotColors.FilmAmber.copy(alpha = 0.7f))
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text(
-                                text = "镜头已自动休眠降温",
-                                color = iShotColors.SilverCream,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "轻触取景框瞬间唤醒",
-                                color = iShotColors.SecondaryAsh,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
-
-                // Developing / newly saved transient pill
-                val overlayPill = when {
-                    isDeveloping -> "暗房冲印中…"
-                    showSavedToast && lastSavedPhoto != null -> lastSavedPhoto?.exifSummary
-                    statusMessage != null && !statusMessage!!.startsWith("已保存") -> statusMessage
-                    else -> null
-                }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !overlayPill.isNullOrBlank() && !isSleeping,
-                    enter = fadeIn(tween(160)),
-                    exit = fadeOut(tween(320)),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp, start = 16.dp, end = 16.dp)
-                ) {
-                    Surface(
-                        color = iShotColors.ObsidianBlack.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(0.5.dp, iShotColors.HairlineBorder)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    AspectRatioMode.entries.forEach { mode ->
+                        val selected = studio.aspectRatio == mode
+                        Surface(
+                            color = if (selected) iShotColors.FilmAmber else Color.Black.copy(alpha = 0.62f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(
+                                0.6.dp,
+                                if (selected) iShotColors.FilmAmber else iShotColors.HairlineBorder
+                            ),
+                            modifier = Modifier.clickable {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                controller.updateStudioConfig { it.copy(aspectRatio = mode) }
+                                showAspectBar = false
+                            }
                         ) {
-                            if (isDeveloping) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(iShotColors.FilmAmber)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
                             Text(
-                                text = overlayPill.orEmpty(),
-                                color = iShotColors.SilverCream,
+                                text = mode.displayName,
+                                color = if (selected) iShotColors.ObsidianBlack else iShotColors.SilverCream,
                                 fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
                     }
                 }
             }
+        }
 
-            // 3. Dedicated Below-Viewfinder Control Dock (Zero Occlusion: morphs in place!)
+        // =========================================================================
+        // LAYER 2: Bottom Control Deck
+        // - Houses the embedded status/EXIF strip at its top (never occluding viewfinder!)
+        // - Becomes completely transparent over 16:9 & Full viewfinders!
+        // =========================================================================
+        val bottomBgModifier = if (isTransparentChrome) {
+            Modifier.background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.35f to Color.Black.copy(alpha = 0.32f),
+                    1f to Color.Black.copy(alpha = 0.56f)
+                )
+            )
+        } else {
+            Modifier.background(Color.Transparent)
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .then(bottomBgModifier)
+                .navigationBarsPadding()
+        ) {
+            // Embedded top-of-dock status line (replaces floating viewfinder pill — zero image occlusion!)
+            val dockStatusText = when {
+                isDeveloping -> "● 暗房冲印中…"
+                showSavedToast && !lastSavedPhoto?.exifSummary.isNullOrBlank() -> lastSavedPhoto?.exifSummary.orEmpty()
+                statusMessage != null && !statusMessage!!.startsWith("已保存") -> statusMessage.orEmpty()
+                else -> ""
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .height(20.dp)
+                    .padding(horizontal = 18.dp),
                 contentAlignment = Alignment.Center
             ) {
-                AnimatedContent(
-                    targetState = dockMode,
-                    transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
-                    label = "dockModeMorph"
-                ) { mode ->
-                    when (mode) {
-                        BottomDockMode.SHUTTER -> {
-                            ShutterMainDock(
-                                capabilities = capabilities,
-                                settings = settings,
-                                studio = studio,
-                                isCapturing = isCapturing,
-                                isDeveloping = isDeveloping,
-                                isSleeping = isSleeping,
-                                lastSavedPhoto = lastSavedPhoto,
-                                shutterPressedAnim = shutterPressedAnim,
-                                showZoomRuler = showZoomRuler,
-                                onToggleZoomRuler = {
-                                    touchActivity()
-                                    showZoomRuler = !showZoomRuler
-                                    lastZoomInteractionMs = System.currentTimeMillis()
-                                },
-                                onZoomRatioChange = { ratio -> applyZoomWithNotchHaptic(ratio) },
-                                onSwitchCamera = {
-                                    touchActivity()
-                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    controller.switchCamera()
-                                },
-                                onOpenExposure = {
-                                    touchActivity()
-                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    dockMode = BottomDockMode.EXPOSURE
-                                },
-                                onOpenFilmLook = {
-                                    touchActivity()
-                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    dockMode = BottomDockMode.FILM_LOOK
-                                },
-                                onShutterClick = {
-                                    touchActivity()
-                                    if (isSleeping) return@ShutterMainDock
-                                    shutterPressedAnim = true
-                                    feedbackEngine.playShutter(
-                                        style = studio.shutterSound,
-                                        hapticsEnabled = studio.hapticsEnabled,
-                                        includeFilmWind = studio.filmWindSoundEnabled
-                                    )
-                                    controller.takePhoto()
-                                },
-                                onOpenGallery = { uri ->
-                                    touchActivity()
-                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(uri, "image/jpeg")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    runCatching { context.startActivity(intent) }
-                                }
-                            )
-                        }
+                if (dockStatusText.isNotEmpty()) {
+                    Text(
+                        text = dockStatusText,
+                        color = if (isDeveloping) iShotColors.FilmAmber else iShotColors.SilverCream.copy(alpha = 0.80f),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
 
-                        BottomDockMode.EXPOSURE -> {
-                            capabilities?.let { caps ->
-                                InlineExposureDock(
-                                    caps = caps,
-                                    settings = settings,
-                                    subTab = exposureSubTab,
-                                    onSubTabChange = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        exposureSubTab = it
-                                    },
-                                    onModeChange = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setExposureMode(it)
-                                    },
-                                    onEvChange = {
-                                        touchActivity()
-                                        controller.setEvSteps(it)
-                                    },
-                                    onIsoSelect = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setManualIso(it)
-                                    },
-                                    onShutterSelect = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setManualExposureNs(it)
-                                    },
-                                    onDone = {
-                                        touchActivity()
-                                        dockMode = BottomDockMode.SHUTTER
-                                    }
+            AnimatedContent(
+                targetState = dockMode,
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                label = "dockModeMorph"
+            ) { mode ->
+                when (mode) {
+                    BottomDockMode.SHUTTER -> {
+                        ShutterMainDock(
+                            capabilities = capabilities,
+                            settings = settings,
+                            studio = studio,
+                            isTransparent = isTransparentChrome,
+                            isCapturing = isCapturing,
+                            isDeveloping = isDeveloping,
+                            isSleeping = isSleeping,
+                            lastSavedPhoto = lastSavedPhoto,
+                            shutterPressedAnim = shutterPressedAnim,
+                            showZoomRuler = showZoomRuler,
+                            onToggleZoomRuler = {
+                                touchActivity()
+                                showZoomRuler = !showZoomRuler
+                                lastZoomInteractionMs = System.currentTimeMillis()
+                            },
+                            onZoomRatioChange = { ratio -> applyZoomWithNotchHaptic(ratio) },
+                            onSwitchCamera = {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                controller.switchCamera()
+                            },
+                            onOpenExposure = {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                dockMode = BottomDockMode.EXPOSURE
+                            },
+                            onOpenFilmLook = {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                dockMode = BottomDockMode.FILM_LOOK
+                            },
+                            onShutterClick = {
+                                touchActivity()
+                                if (isSleeping) return@ShutterMainDock
+                                shutterPressedAnim = true
+                                feedbackEngine.playShutter(
+                                    style = studio.shutterSound,
+                                    hapticsEnabled = studio.hapticsEnabled,
+                                    includeFilmWind = studio.filmWindSoundEnabled
                                 )
+                                controller.takePhoto(screenPortraitAspect)
+                            },
+                            onOpenGallery = { uri ->
+                                touchActivity()
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "image/jpeg")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(intent) }
                             }
-                        }
+                        )
+                    }
 
-                        BottomDockMode.FILM_LOOK -> {
-                            InlineFilmLookDock(
-                                studio = studio,
-                                onUpdateStudio = {
-                                    touchActivity()
-                                    controller.updateStudioConfig(it)
-                                },
-                                onTickHaptic = {
+                    BottomDockMode.EXPOSURE -> {
+                        capabilities?.let { caps ->
+                            InlineExposureDock(
+                                caps = caps,
+                                settings = settings,
+                                subTab = exposureSubTab,
+                                isTransparent = isTransparentChrome,
+                                onSubTabChange = {
                                     touchActivity()
                                     feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                    exposureSubTab = it
+                                },
+                                onModeChange = {
+                                    touchActivity()
+                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                    controller.setExposureMode(it)
+                                },
+                                onEvChange = {
+                                    touchActivity()
+                                    controller.setEvSteps(it)
+                                },
+                                onIsoSelect = {
+                                    touchActivity()
+                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                    controller.setManualIso(it)
+                                },
+                                onShutterSelect = {
+                                    touchActivity()
+                                    feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                    controller.setManualExposureNs(it)
                                 },
                                 onDone = {
                                     touchActivity()
@@ -756,11 +884,30 @@ fun CameraScreen(
                             )
                         }
                     }
+
+                    BottomDockMode.FILM_LOOK -> {
+                        InlineFilmLookDock(
+                            studio = studio,
+                            isTransparent = isTransparentChrome,
+                            onUpdateStudio = {
+                                touchActivity()
+                                controller.updateStudioConfig(it)
+                            },
+                            onTickHaptic = {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                            },
+                            onDone = {
+                                touchActivity()
+                                dockMode = BottomDockMode.SHUTTER
+                            }
+                        )
+                    }
                 }
             }
         }
 
-        // Dedicated Full-Screen Settings Page (Body, Sound, Signature, ProXDR, Grid, Hardware)
+        // Dedicated Full-Screen Settings Page
         AnimatedVisibility(
             visible = showSettingsPage,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(tween(180)),
@@ -834,6 +981,7 @@ private fun ShutterMainDock(
     capabilities: CameraCapabilities?,
     settings: CaptureSettings,
     studio: com.ishot.app.render.StudioConfig,
+    isTransparent: Boolean,
     isCapturing: Boolean,
     isDeveloping: Boolean,
     isSleeping: Boolean,
@@ -850,6 +998,10 @@ private fun ShutterMainDock(
 ) {
     val latestZoom by rememberUpdatedState(settings.zoomRatio)
     val latestCaps by rememberUpdatedState(capabilities)
+    val baseEq = capabilities?.defaultLensSpec?.eq35mm ?: 24
+    val pillBg = if (isTransparent) Color.Black.copy(alpha = 0.38f) else iShotColors.DarkroomSurface
+    val activePillBg = if (isTransparent) Color.Black.copy(alpha = 0.65f) else iShotColors.ElevatedCard
+    val labelIdleColor = if (isTransparent) iShotColors.SilverCream.copy(alpha = 0.85f) else iShotColors.SecondaryAsh
 
     Column(
         modifier = Modifier
@@ -857,12 +1009,13 @@ private fun ShutterMainDock(
             .padding(horizontal = 22.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Row A: Flip | Slideable Zoom Bar / Expanded Ruler | Sole Exposure Trigger
+        // Row A: Flip | Slideable Focal-Length Selector (15mm / 24mm / 73mm) | Exposure
         if (showZoomRuler && capabilities?.facing == LensFacingMode.BACK) {
             PrecisionZoomRuler(
                 zoomRatio = settings.zoomRatio,
                 minZoom = capabilities.zoomRange.lower,
                 maxZoom = capabilities.zoomRange.upper.coerceAtMost(15.0f),
+                isTransparent = isTransparent,
                 onZoomChange = onZoomRatioChange
             )
         } else {
@@ -873,7 +1026,7 @@ private fun ShutterMainDock(
             ) {
                 Text(
                     text = if (capabilities?.facing == LensFacingMode.FRONT) "后置" else "前置",
-                    color = iShotColors.SecondaryAsh,
+                    color = labelIdleColor,
                     fontSize = 12.sp,
                     modifier = Modifier
                         .clickable(enabled = !isCapturing) { onSwitchCamera() }
@@ -882,9 +1035,8 @@ private fun ShutterMainDock(
 
                 val presets = capabilities?.zoomPresets.orEmpty()
                 if (presets.isNotEmpty()) {
-                    // Supports both direct tap on 0.6x/1x/3x AND horizontal drag to slide zoom seamlessly!
                     Surface(
-                        color = iShotColors.DarkroomSurface,
+                        color = pillBg,
                         shape = RoundedCornerShape(18.dp),
                         border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
                         modifier = Modifier.pointerInput(Unit) {
@@ -912,12 +1064,12 @@ private fun ShutterMainDock(
                             presets.forEachIndexed { idx, preset ->
                                 val selected = idx == closestIdx
                                 val label = if (selected && abs(settings.zoomRatio - preset.ratio) >= 0.08f) {
-                                    "${"%.1f".format(settings.zoomRatio)}x"
+                                    formatFocalMm(settings.zoomRatio, baseEq)
                                 } else {
                                     preset.label
                                 }
                                 Surface(
-                                    color = if (selected) iShotColors.ElevatedCard else Color.Transparent,
+                                    color = if (selected) activePillBg else Color.Transparent,
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.clickable {
                                         if (selected) {
@@ -929,11 +1081,11 @@ private fun ShutterMainDock(
                                 ) {
                                     Text(
                                         text = label,
-                                        color = if (selected) iShotColors.FilmAmber else iShotColors.SecondaryAsh,
+                                        color = if (selected) iShotColors.FilmAmber else labelIdleColor,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
                                     )
                                 }
                             }
@@ -942,7 +1094,7 @@ private fun ShutterMainDock(
                 } else {
                     Text(
                         text = "${capabilities?.defaultLensSpec?.eq35mm ?: 21}mm",
-                        color = iShotColors.SecondaryAsh,
+                        color = labelIdleColor,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -950,7 +1102,7 @@ private fun ShutterMainDock(
 
                 Text(
                     text = if (settings.exposureMode == ExposureMode.MANUAL) "M 曝光" else "曝光",
-                    color = if (settings.exposureMode == ExposureMode.MANUAL) iShotColors.FilmAmber else iShotColors.SecondaryAsh,
+                    color = if (settings.exposureMode == ExposureMode.MANUAL) iShotColors.FilmAmber else labelIdleColor,
                     fontSize = 12.sp,
                     modifier = Modifier
                         .clickable { onOpenExposure() }
@@ -959,9 +1111,9 @@ private fun ShutterMainDock(
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-        // Row B: Thumbnail | Mechanical Shutter | Film & Frame Trigger
+        // Row B: Validated Gallery Thumbnail | Mechanical Shutter | Film & Frame
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -988,7 +1140,7 @@ private fun ShutterMainDock(
                 modifier = Modifier
                     .size(50.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(iShotColors.DarkroomSurface)
+                    .background(pillBg)
                     .border(
                         width = if (isDeveloping) 1.5.dp else 0.8.dp,
                         color = thumbBorderColor,
@@ -1009,7 +1161,7 @@ private fun ShutterMainDock(
                 } else {
                     Text(
                         text = if (isDeveloping) "···" else "相册",
-                        color = iShotColors.SecondaryAsh,
+                        color = labelIdleColor,
                         fontSize = 10.sp
                     )
                 }
@@ -1023,7 +1175,7 @@ private fun ShutterMainDock(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(76.dp)
+                    .size(74.dp)
                     .scale(shutterScale)
                     .clip(CircleShape)
                     .border(2.5.dp, iShotColors.SilverCream, CircleShape)
@@ -1050,7 +1202,7 @@ private fun ShutterMainDock(
             }
 
             Surface(
-                color = iShotColors.DarkroomSurface,
+                color = pillBg,
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(
                     0.8.dp,
@@ -1082,14 +1234,12 @@ private fun ShutterMainDock(
     }
 }
 
-/**
- * Logarithmic precision horizontal zoom wheel ruler (0.6x ~ 15.0x) with optical lens notch ticks.
- */
 @Composable
 private fun PrecisionZoomRuler(
     zoomRatio: Float,
     minZoom: Float,
     maxZoom: Float,
+    isTransparent: Boolean,
     onZoomChange: (Float) -> Unit
 ) {
     val latestZoom by rememberUpdatedState(zoomRatio)
@@ -1097,81 +1247,70 @@ private fun PrecisionZoomRuler(
     val logMax = ln(maxZoom)
     val progress = ((ln(zoomRatio.coerceIn(minZoom, maxZoom)) - logMin) / (logMax - logMin)).coerceIn(0f, 1f)
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(if (isTransparent) Color.Black.copy(alpha = 0.45f) else iShotColors.DarkroomSurface)
+            .border(0.5.dp, iShotColors.HairlineBorder, RoundedCornerShape(17.dp))
+            .pointerInput(minZoom, maxZoom) {
+                detectHorizontalDragGestures { _, dragAmount ->
+                    val logCur = ln(latestZoom.coerceIn(minZoom, maxZoom))
+                    val deltaLog = (dragAmount / size.width.toFloat()) * (logMax - logMin) * 1.15f
+                    onZoomChange(exp(logCur + deltaLog))
+                }
+            }
+            .pointerInput(minZoom, maxZoom) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onZoomChange(exp(logMin + frac * (logMax - logMin)))
+                }
+            }
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
-                .clip(RoundedCornerShape(17.dp))
-                .background(iShotColors.DarkroomSurface)
-                .border(0.5.dp, iShotColors.HairlineBorder, RoundedCornerShape(17.dp))
-                .pointerInput(minZoom, maxZoom) {
-                    detectHorizontalDragGestures { _, dragAmount ->
-                        val logCur = ln(latestZoom.coerceIn(minZoom, maxZoom))
-                        val deltaLog = (dragAmount / size.width.toFloat()) * (logMax - logMin) * 1.15f
-                        onZoomChange(exp(logCur + deltaLog))
-                    }
-                }
-                .pointerInput(minZoom, maxZoom) {
-                    detectTapGestures { offset ->
-                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        onZoomChange(exp(logMin + frac * (logMax - logMin)))
-                    }
-                }
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-                val totalTicks = 36
-                for (i in 0..totalTicks) {
-                    val frac = i.toFloat() / totalTicks
-                    val x = size.width * frac
-                    val isMajor = i % 6 == 0
-                    val tickH = if (isMajor) size.height * 0.46f else size.height * 0.24f
-                    val topY = (size.height - tickH) / 2f
-                    drawLine(
-                        color = if (isMajor) iShotColors.SilverCream.copy(alpha = 0.55f) else iShotColors.HairlineBorder,
-                        start = Offset(x, topY),
-                        end = Offset(x, topY + tickH),
-                        strokeWidth = if (isMajor) 2f else 1.2f
-                    )
-                }
-
-                // Highlight optical lens switch markers (0.6x, 1x, 3x)
-                val opticalMarks = floatArrayOf(0.6f, 1.0f, 3.0f)
-                opticalMarks.forEach { m ->
-                    if (m in minZoom..maxZoom) {
-                        val mx = size.width * ((ln(m) - logMin) / (logMax - logMin))
-                        drawCircle(
-                            color = iShotColors.SilverCream.copy(alpha = 0.8f),
-                            radius = 3.2f,
-                            center = Offset(mx, size.height * 0.82f)
-                        )
-                    }
-                }
-
-                // Active amber thumb needle
-                val activeX = size.width * progress
+        Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+            val totalTicks = 36
+            for (i in 0..totalTicks) {
+                val frac = i.toFloat() / totalTicks
+                val x = size.width * frac
+                val isMajor = i % 6 == 0
+                val tickH = if (isMajor) size.height * 0.46f else size.height * 0.24f
+                val topY = (size.height - tickH) / 2f
                 drawLine(
-                    color = iShotColors.FilmAmber,
-                    start = Offset(activeX, size.height * 0.12f),
-                    end = Offset(activeX, size.height * 0.88f),
-                    strokeWidth = 4.5f
+                    color = if (isMajor) iShotColors.SilverCream.copy(alpha = 0.55f) else iShotColors.HairlineBorder,
+                    start = Offset(x, topY),
+                    end = Offset(x, topY + tickH),
+                    strokeWidth = if (isMajor) 2f else 1.2f
                 )
             }
+            val opticalMarks = floatArrayOf(0.6f, 1.0f, 3.0f)
+            opticalMarks.forEach { m ->
+                if (m in minZoom..maxZoom) {
+                    val mx = size.width * ((ln(m) - logMin) / (logMax - logMin))
+                    drawCircle(
+                        color = iShotColors.SilverCream.copy(alpha = 0.8f),
+                        radius = 3.2f,
+                        center = Offset(mx, size.height * 0.82f)
+                    )
+                }
+            }
+            val activeX = size.width * progress
+            drawLine(
+                color = iShotColors.FilmAmber,
+                start = Offset(activeX, size.height * 0.12f),
+                end = Offset(activeX, size.height * 0.88f),
+                strokeWidth = 4.5f
+            )
         }
     }
 }
 
-/**
- * Compact in-place Exposure Dock that sits strictly below the viewfinder (zero occlusion).
- */
 @Composable
 private fun InlineExposureDock(
     caps: CameraCapabilities,
     settings: CaptureSettings,
     subTab: ExposureSubTab,
+    isTransparent: Boolean,
     onSubTabChange: (ExposureSubTab) -> Unit,
     onModeChange: (ExposureMode) -> Unit,
     onEvChange: (Int) -> Unit,
@@ -1190,9 +1329,9 @@ private fun InlineExposureDock(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MiniChip("AUTO", settings.exposureMode == ExposureMode.AUTO) { onModeChange(ExposureMode.AUTO) }
+                MiniChip("AUTO", settings.exposureMode == ExposureMode.AUTO, isTransparent) { onModeChange(ExposureMode.AUTO) }
                 if (caps.supportsManualSensor) {
-                    MiniChip("M 手动", settings.exposureMode == ExposureMode.MANUAL) { onModeChange(ExposureMode.MANUAL) }
+                    MiniChip("M 手动", settings.exposureMode == ExposureMode.MANUAL, isTransparent) { onModeChange(ExposureMode.MANUAL) }
                 }
             }
 
@@ -1207,7 +1346,7 @@ private fun InlineExposureDock(
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         if (settings.exposureMode == ExposureMode.AUTO) {
             Row(
@@ -1237,14 +1376,14 @@ private fun InlineExposureDock(
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MiniChip("ISO ${settings.manualIso}", subTab == ExposureSubTab.ISO) {
+                MiniChip("ISO ${settings.manualIso}", subTab == ExposureSubTab.ISO, isTransparent) {
                     onSubTabChange(ExposureSubTab.ISO)
                 }
-                MiniChip("S ${ExposureScales.formatShutter(settings.manualExposureNs)}", subTab == ExposureSubTab.SHUTTER) {
+                MiniChip("S ${ExposureScales.formatShutter(settings.manualExposureNs)}", subTab == ExposureSubTab.SHUTTER, isTransparent) {
                     onSubTabChange(ExposureSubTab.SHUTTER)
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             val isos = remember(caps.isoRange) { ExposureScales.availableIsos(caps.isoRange) }
             val shutters = remember(caps.exposureTimeRangeNs) {
                 ExposureScales.availableShutters(caps.exposureTimeRangeNs)
@@ -1257,11 +1396,11 @@ private fun InlineExposureDock(
             ) {
                 if (subTab == ExposureSubTab.ISO) {
                     isos.forEach { iso ->
-                        MiniChip(iso.toString(), iso == settings.manualIso) { onIsoSelect(iso) }
+                        MiniChip(iso.toString(), iso == settings.manualIso, isTransparent) { onIsoSelect(iso) }
                     }
                 } else {
                     shutters.forEach { ns ->
-                        MiniChip(ExposureScales.formatShutter(ns), ns == settings.manualExposureNs) {
+                        MiniChip(ExposureScales.formatShutter(ns), ns == settings.manualExposureNs, isTransparent) {
                             onShutterSelect(ns)
                         }
                     }
@@ -1272,9 +1411,14 @@ private fun InlineExposureDock(
 }
 
 @Composable
-private fun MiniChip(text: String, selected: Boolean, onClick: () -> Unit) {
+private fun MiniChip(text: String, selected: Boolean, isTransparent: Boolean, onClick: () -> Unit) {
+    val bg = when {
+        selected -> iShotColors.FilmAmber.copy(alpha = 0.24f)
+        isTransparent -> Color.Black.copy(alpha = 0.42f)
+        else -> iShotColors.DarkroomSurface
+    }
     Surface(
-        color = if (selected) iShotColors.FilmAmber.copy(alpha = 0.22f) else iShotColors.DarkroomSurface,
+        color = bg,
         shape = RoundedCornerShape(8.dp),
         border = BorderStroke(
             if (selected) 1.dp else 0.5.dp,

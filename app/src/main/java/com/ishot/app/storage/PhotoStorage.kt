@@ -37,7 +37,8 @@ object PhotoStorage {
         underExposedResult: TotalCaptureResult? = null,
         capabilities: CameraCapabilities,
         settings: CaptureSettings,
-        studio: StudioConfig
+        studio: StudioConfig,
+        screenPortraitAspect: Float = 9f / 19.8f
     ): SavedPhotoResult {
         val now = Date()
         val fileName = "ISHOT_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(now)}.jpg"
@@ -97,7 +98,8 @@ object PhotoStorage {
                     exifInfo = frameInfo,
                     proXdrEnabled = settings.proXdrEnabled,
                     underExposedBytes = underExposedBytes,
-                    physicalExposureRatio = physicalExposureRatio
+                    physicalExposureRatio = physicalExposureRatio,
+                    screenPortraitAspect = screenPortraitAspect
                 )
             } else {
                 jpegBytes

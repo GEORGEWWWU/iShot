@@ -58,6 +58,7 @@ object FilmPhotoProcessor {
     fun needsPixelProcessing(studio: StudioConfig): Boolean {
         return !studio.filter.isIdentity ||
             studio.frame != FrameStyle.NONE ||
+            studio.aspectRatio != AspectRatioMode.RATIO_3_4 ||
             (studio.signature.enabled && studio.signature.text.isNotBlank())
     }
 
@@ -89,7 +90,8 @@ object FilmPhotoProcessor {
         exifInfo: FrameExifInfo,
         proXdrEnabled: Boolean,
         underExposedBytes: ByteArray? = null,
-        physicalExposureRatio: Float = 1.0f
+        physicalExposureRatio: Float = 1.0f,
+        screenPortraitAspect: Float = 9f / 19.8f
     ): ByteArray {
         val orientation = readExifOrientation(rawJpegBytes)
         val targetCs = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
@@ -102,13 +104,12 @@ object FilmPhotoProcessor {
 
         val workingCs = wideColorSpace(decoded.colorSpace)
 
-        val upright = applyOrientation(decoded, orientation, workingCs)
-        if (upright !== decoded) {
+        val uprightFull = applyOrientation(decoded, orientation, workingCs)
+        if (uprightFull !== decoded) {
             decoded.recycle()
         }
 
-        // Compute true physical HDR Gainmap from the hardware dual-exposure pair BEFORE grading
-        // so the Gainmap strictly reflects real sensor photons (never affected by LUT/vignette/grain).
+        // Compute true physical HDR Gainmap on full sensor frame BEFORE cropping/grading
         var dualGainData: DualGainResult? = null
         if (proXdrEnabled &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
@@ -117,7 +118,7 @@ object FilmPhotoProcessor {
         ) {
             runCatching {
                 dualGainData = solvePhysicalDualExposureGain(
-                    baseUpright = upright,
+                    baseUpright = uprightFull,
                     underExposedBytes = underExposedBytes,
                     orientation = orientation,
                     physicalExposureRatio = physicalExposureRatio
@@ -125,6 +126,52 @@ object FilmPhotoProcessor {
             }.onFailure { e ->
                 Log.w(TAG, "Dual-exposure physical gain solve failed: ${e.message}")
             }
+        }
+
+        // Center-crop to selected AspectRatioMode (and crop physical Gainmap in lockstep!)
+        val cropRect = computeAspectCropRect(
+            width = uprightFull.width,
+            height = uprightFull.height,
+            mode = studio.aspectRatio,
+            screenPortraitAspect = screenPortraitAspect
+        )
+        val upright = if (cropRect.left > 0 || cropRect.top > 0 ||
+            cropRect.width() < uprightFull.width || cropRect.height() < uprightFull.height
+        ) {
+            val cropped = Bitmap.createBitmap(
+                uprightFull,
+                cropRect.left,
+                cropRect.top,
+                cropRect.width(),
+                cropRect.height()
+            )
+            // Keep Display P3 color space intact on cropped bitmap
+            val croppedWide = if (cropped.colorSpace == workingCs) {
+                cropped
+            } else {
+                val wBmp = createWideBitmap(cropped.width, cropped.height, workingCs)
+                Canvas(wBmp).drawBitmap(cropped, 0f, 0f, null)
+                cropped.recycle()
+                wBmp
+            }
+            // Crop physical Gainmap using exact same normalized rect
+            dualGainData = dualGainData?.let { gm ->
+                val gx = (cropRect.left.toFloat() / uprightFull.width * gm.photoGainBitmap.width).roundToInt()
+                    .coerceIn(0, gm.photoGainBitmap.width - 1)
+                val gy = (cropRect.top.toFloat() / uprightFull.height * gm.photoGainBitmap.height).roundToInt()
+                    .coerceIn(0, gm.photoGainBitmap.height - 1)
+                val gw = (cropRect.width().toFloat() / uprightFull.width * gm.photoGainBitmap.width).roundToInt()
+                    .coerceIn(1, gm.photoGainBitmap.width - gx)
+                val gh = (cropRect.height().toFloat() / uprightFull.height * gm.photoGainBitmap.height).roundToInt()
+                    .coerceIn(1, gm.photoGainBitmap.height - gy)
+                val croppedGm = Bitmap.createBitmap(gm.photoGainBitmap, gx, gy, gw, gh)
+                gm.photoGainBitmap.recycle()
+                gm.copy(photoGainBitmap = croppedGm)
+            }
+            uprightFull.recycle()
+            croppedWide
+        } else {
+            uprightFull
         }
 
         // Step 1: Apply film color matrix, grain, and vignette in full Display P3 wide gamut
@@ -260,7 +307,7 @@ object FilmPhotoProcessor {
         underSmall.recycle()
 
         val lut = invGamma22Lut
-        val maxAllowedRatio = physicalExposureRatio.coerceIn(1.5f, 4.8f)
+        val maxAllowedRatio = physicalExposureRatio.coerceIn(1.6f, 5.8f)
         val gains = FloatArray(count)
         val hist = IntArray(256)
 
@@ -274,7 +321,7 @@ object FilmPhotoProcessor {
             val lSdr = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * bl0
 
             // Shadows & low-mids stay strictly 1.0x (prevents underexposed sensor noise in shadows)
-            if (lSdr < 0.14f) {
+            if (lSdr < 0.12f) {
                 gains[i] = 1.0f
                 continue
             }
@@ -285,10 +332,10 @@ object FilmPhotoProcessor {
             val lUnder = 0.2126f * r1 + 0.7152f * g1 + 0.0722f * bl1
 
             val lRealHdr = lUnder * physicalExposureRatio
-            val rawRatio = ((lRealHdr + 0.015f) / (lSdr + 0.015f)).coerceIn(1.0f, maxAllowedRatio)
+            val rawRatio = ((lRealHdr + 0.008f) / (lSdr + 0.008f)).coerceIn(1.0f, maxAllowedRatio)
 
-            // Smooth confidence ramp between lSdr 0.14..0.38 so midtone transition is seamless
-            val weight = ((lSdr - 0.14f) / 0.24f).coerceIn(0f, 1f)
+            // Smooth confidence ramp between lSdr 0.12..0.34 so midtone transition is seamless
+            val weight = ((lSdr - 0.12f) / 0.22f).coerceIn(0f, 1f)
             val smoothW = weight * weight * (3f - 2f * weight)
             val finalRatio = 1.0f + (rawRatio - 1.0f) * smoothW
 
@@ -387,13 +434,45 @@ object FilmPhotoProcessor {
         val gainmap = Gainmap(outGmBitmap).apply {
             setRatioMin(1.0f, 1.0f, 1.0f)
             setRatioMax(peak, peak, peak)
-            setGamma(1.0f, 1.0f, 1.0f)
+            // Gentle 0.92 optical gamma lifts bright highlight brilliance closer to native camera tuning
+            setGamma(0.92f, 0.92f, 0.92f)
             setEpsilonSdr(0.0f, 0.0f, 0.0f)
             setEpsilonHdr(0.0f, 0.0f, 0.0f)
             minDisplayRatioForHdrTransition = 1.0f
             displayRatioForFullHdr = peak
         }
         return gainmap to outGmBitmap
+    }
+
+    private fun computeAspectCropRect(
+        width: Int,
+        height: Int,
+        mode: AspectRatioMode,
+        screenPortraitAspect: Float
+    ): Rect {
+        val isLandscapePhoto = width > height
+        val targetRatio = when (mode) {
+            AspectRatioMode.RATIO_3_4 -> if (isLandscapePhoto) 4f / 3f else 3f / 4f
+            AspectRatioMode.RATIO_1_1 -> 1f
+            AspectRatioMode.RATIO_16_9 -> if (isLandscapePhoto) 16f / 9f else 9f / 16f
+            AspectRatioMode.RATIO_FULL -> if (isLandscapePhoto) 1f / screenPortraitAspect else screenPortraitAspect
+            AspectRatioMode.RATIO_CINEMA -> 2.39f
+        }
+        val currentRatio = width.toFloat() / height.toFloat()
+        if (kotlin.math.abs(currentRatio - targetRatio) < 0.015f) {
+            return Rect(0, 0, width, height)
+        }
+        return if (currentRatio > targetRatio) {
+            // Crop horizontally
+            val newW = (height * targetRatio).roundToInt().coerceIn(1, width)
+            val left = (width - newW) / 2
+            Rect(left, 0, left + newW, height)
+        } else {
+            // Crop vertically
+            val newH = (width / targetRatio).roundToInt().coerceIn(1, height)
+            val top = (height - newH) / 2
+            Rect(0, top, width, top + newH)
+        }
     }
 
     /**

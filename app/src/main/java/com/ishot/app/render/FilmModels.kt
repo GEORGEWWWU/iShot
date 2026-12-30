@@ -83,6 +83,7 @@ data class StudioConfig(
     val frame: FrameStyle = FrameStyle.NONE,
     val signature: SignatureConfig = SignatureConfig(),
     val shutterSound: ShutterSoundStyle = ShutterSoundStyle.LEICA_M,
+    val filmWindSoundEnabled: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val showGrid: Boolean = false
 )

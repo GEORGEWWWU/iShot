@@ -49,6 +49,7 @@ class SettingsStore(context: Context) {
                 alpha = prefs.getFloat(KEY_SIG_ALPHA, 0.88f)
             ),
             shutterSound = sound,
+            filmWindSoundEnabled = prefs.getBoolean(KEY_FILM_WIND, false),
             hapticsEnabled = prefs.getBoolean(KEY_HAPTICS, true),
             showGrid = prefs.getBoolean(KEY_SHOW_GRID, false)
         )
@@ -71,6 +72,7 @@ class SettingsStore(context: Context) {
             .putFloat(KEY_SIG_SCALE, config.signature.scale)
             .putFloat(KEY_SIG_ALPHA, config.signature.alpha)
             .putString(KEY_SHUTTER_SOUND, config.shutterSound.name)
+            .putBoolean(KEY_FILM_WIND, config.filmWindSoundEnabled)
             .putBoolean(KEY_HAPTICS, config.hapticsEnabled)
             .putBoolean(KEY_SHOW_GRID, config.showGrid)
             .apply()
@@ -98,6 +100,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SIG_SCALE = "sig_scale"
         private const val KEY_SIG_ALPHA = "sig_alpha"
         private const val KEY_SHUTTER_SOUND = "shutter_sound"
+        private const val KEY_FILM_WIND = "film_wind_sound"
         private const val KEY_HAPTICS = "haptics_enabled"
         private const val KEY_SHOW_GRID = "show_grid"
         private const val KEY_PRO_XDR = "pro_xdr_enabled"

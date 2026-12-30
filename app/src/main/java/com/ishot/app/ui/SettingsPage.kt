@@ -158,6 +158,17 @@ fun SettingsPage(
 
             Spacer(modifier = Modifier.height(10.dp))
             SettingsToggleCard(
+                title = "胶片过片拉卷声",
+                subtitle = "快门结束后轻柔衔接短促机械拉卷尾音",
+                checked = studio.filmWindSoundEnabled,
+                onCheckedChange = { enabled ->
+                    onTickHaptic()
+                    onUpdateStudio { it.copy(filmWindSoundEnabled = enabled) }
+                }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            SettingsToggleCard(
                 title = "线性马达触感反馈",
                 subtitle = "快门机械冲击、焦段切换与拨盘阻尼震动",
                 checked = studio.hapticsEnabled,

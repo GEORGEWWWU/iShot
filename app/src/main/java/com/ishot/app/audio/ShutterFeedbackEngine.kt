@@ -22,10 +22,10 @@ import kotlin.math.tanh
 import kotlin.random.Random
 
 enum class ShutterSoundStyle(val displayName: String, val subtitle: String) {
-    LEICA_M("旁轴布帘 · M", "清脆金属释放 + 干脆布帘阻尼（标配拉卷声）"),
-    SLR_NIKON("单反反光板 · FM2", "扎实反光板 + 锋利钛合金帘幕（标配拉卷声）"),
-    HASSELBLAD_LEAF("中画幅镜间 · 500C", "高频钟表级镜间叶片脆响（标配拉卷声）"),
-    SILENT("静音", "无快门声与拉卷声，仅保留线性马达触感")
+    LEICA_M("旁轴布帘 · M", "清脆镁合金释放 + 紧致布帘阻尼"),
+    SLR_NIKON("单反反光板 · FM2", "浑厚有力三段式反光板与金属帘幕"),
+    HASSELBLAD_LEAF("中画幅镜间 · 500C", "清亮精密钟表级高频镜间叶片"),
+    SILENT("静音", "无声，仅保留线性马达触感")
 }
 
 class ShutterFeedbackEngine(private val context: Context) {
@@ -57,21 +57,21 @@ class ShutterFeedbackEngine(private val context: Context) {
             context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
 
-        loadSynthSound(ShutterSoundStyle.LEICA_M, synthesizeCrispLeicaM())
-        loadSynthSound(ShutterSoundStyle.SLR_NIKON, synthesizeCrispSlrMirror())
-        loadSynthSound(ShutterSoundStyle.HASSELBLAD_LEAF, synthesizeCrispLeafShutter())
-        filmWindSoundId = loadRawPcm("film_wind_v3.wav", synthesizeCompactFilmWind())
+        loadSynthSound(ShutterSoundStyle.LEICA_M, synthesizeLeicaM())
+        loadSynthSound(ShutterSoundStyle.SLR_NIKON, synthesizeSlrMirror())
+        loadSynthSound(ShutterSoundStyle.HASSELBLAD_LEAF, synthesizeLeafShutter())
+        filmWindSoundId = loadRawPcm("film_wind_v4.wav", synthesizeSubtleFilmWind())
     }
 
     /**
-     * Plays crisp mechanical shutter sound and automatically follows up with the standard
-     * compact (~200ms) mechanical film-advance wind sound so it finishes cleanly alongside developing.
-     * Cancels any previous wind stream immediately so rapid shots never overlap.
+     * Plays the primary mechanical shutter sound at full crisp presence.
+     * When [includeFilmWind] is enabled, follows up cleanly after the shutter settles
+     * with a subtle, low-volume (~32%) compact mechanical film-wind ratchet.
      */
     fun playShutter(
         style: ShutterSoundStyle,
         hapticsEnabled: Boolean,
-        includeFilmWind: Boolean = true
+        includeFilmWind: Boolean
     ) {
         cancelPendingWind()
 
@@ -86,16 +86,14 @@ class ShutterFeedbackEngine(private val context: Context) {
 
             if (includeFilmWind && filmWindSoundId > 0) {
                 val delayMs = when (style) {
-                    ShutterSoundStyle.SLR_NIKON -> 150L
-                    ShutterSoundStyle.HASSELBLAD_LEAF -> 115L
-                    ShutterSoundStyle.LEICA_M -> 120L
+                    ShutterSoundStyle.SLR_NIKON -> 230L
+                    ShutterSoundStyle.HASSELBLAD_LEAF -> 175L
+                    ShutterSoundStyle.LEICA_M -> 185L
                     ShutterSoundStyle.SILENT -> 0L
                 }
                 val windTask = Runnable {
-                    lastWindStreamId = soundPool.play(filmWindSoundId, 0.78f, 0.78f, 1, 0, 1.0f)
-                    if (hapticsEnabled) {
-                        triggerWindTickHaptic()
-                    }
+                    // Keep film-wind subtly below shutter volume so shutter remains the hero
+                    lastWindStreamId = soundPool.play(filmWindSoundId, 0.34f, 0.34f, 1, 0, 1.0f)
                 }
                 pendingWindRunnable = windTask
                 mainHandler.postDelayed(windTask, delayMs)
@@ -132,31 +130,19 @@ class ShutterFeedbackEngine(private val context: Context) {
         if (!v.hasVibrator()) return
         when (style) {
             ShutterSoundStyle.SLR_NIKON -> {
-                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 18, 38, 14), intArrayOf(0, 240, 0, 165), -1))
+                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 20, 42, 16), intArrayOf(0, 240, 0, 165), -1))
             }
             ShutterSoundStyle.HASSELBLAD_LEAF -> {
-                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 11, 18, 9), intArrayOf(0, 210, 0, 130), -1))
+                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 12, 20, 10), intArrayOf(0, 210, 0, 130), -1))
             }
             ShutterSoundStyle.LEICA_M, ShutterSoundStyle.SILENT -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
                 } else {
-                    v.vibrate(VibrationEffect.createOneShot(16L, 210))
+                    v.vibrate(VibrationEffect.createOneShot(17L, 210))
                 }
             }
         }
-    }
-
-    private fun triggerWindTickHaptic() {
-        val v = vibrator ?: return
-        if (!v.hasVibrator()) return
-        v.vibrate(
-            VibrationEffect.createWaveform(
-                longArrayOf(0, 8, 28, 8, 28, 8),
-                intArrayOf(0, 65, 0, 75, 0, 60),
-                -1
-            )
-        )
     }
 
     fun release() {
@@ -165,7 +151,7 @@ class ShutterFeedbackEngine(private val context: Context) {
     }
 
     private fun loadSynthSound(style: ShutterSoundStyle, pcm: ShortArray) {
-        soundIds[style] = loadRawPcm("shutter_v3_${style.name.lowercase()}.wav", pcm)
+        soundIds[style] = loadRawPcm("shutter_v4_${style.name.lowercase()}.wav", pcm)
     }
 
     private fun loadRawPcm(fileName: String, pcm: ShortArray): Int {
@@ -177,162 +163,146 @@ class ShutterFeedbackEngine(private val context: Context) {
     }
 
     /**
-     * Crisp Leica M: keeps the beloved tight two-stage timing, removes muddiness,
-     * and injects razor-sharp 6.5kHz-10.5kHz brass/spring transients for true crispness.
+     * Leica M: retains the beloved tight two-stage cloth focal-plane body from v2,
+     * enriched with clean 5.8kHz-8.5kHz metallic brass brightness (without hollowing out mids).
      */
-    private fun synthesizeCrispLeicaM(): ShortArray {
-        val len = (SAMPLE_RATE * 0.115).toInt()
+    private fun synthesizeLeicaM(): ShortArray {
+        val len = (SAMPLE_RATE * 0.140).toInt()
         val buf = DoubleArray(len)
-        val rng = Random(311)
-        val hpAir = BiquadHighpass(SAMPLE_RATE.toDouble(), 5800.0, 0.9)
-        val bpSnap = BiquadBandpass(SAMPLE_RATE.toDouble(), 7400.0, 2.0)
-        val bpMid = BiquadBandpass(SAMPLE_RATE.toDouble(), 2650.0, 1.8)
-        val bpBody = BiquadBandpass(SAMPLE_RATE.toDouble(), 380.0, 2.2)
+        val rng = Random(101)
+        val bpBright = BiquadBandpass(SAMPLE_RATE.toDouble(), 6400.0, 1.7)
+        val bpHigh = BiquadBandpass(SAMPLE_RATE.toDouble(), 3600.0, 2.0)
+        val bpCloth = BiquadBandpass(SAMPLE_RATE.toDouble(), 1450.0, 1.5)
+        val bpBody = BiquadBandpass(SAMPLE_RATE.toDouble(), 330.0, 1.9)
 
         for (i in 0 until len) {
             val t = i.toDouble() / SAMPLE_RATE
             val white = rng.nextDouble() * 2.0 - 1.0
 
-            // Stage 1: Razor-sharp metallic release click (0ms)
-            val envSharp1 = exp(-t * 340.0)
-            val envMid1 = exp(-t * 175.0)
-            val s1 = hpAir.process(white) * envSharp1 * 3.8 +
-                bpSnap.process(white) * envSharp1 * 3.4 +
-                bpMid.process(white) * envMid1 * 1.9 +
-                (sin(2 * PI * 6800 * t) * 0.45 + sin(2 * PI * 3200 * t) * 0.35) * envSharp1
+            // Stage 1: Crisp metallic release click (0ms) — full mid-high body + bright sheen
+            val env1 = exp(-t * 155.0)
+            val envBright1 = exp(-t * 210.0)
+            val click1 = bpHigh.process(white) * env1 * 2.6 +
+                bpBright.process(white) * envBright1 * 2.4 +
+                sin(2 * PI * 2650 * t) * env1 * 0.45 +
+                sin(2 * PI * 5400 * t) * envBright1 * 0.30
 
-            // Stage 2: Damped cloth curtain stop with crisp brass catch (23ms)
-            val t2 = t - 0.023
-            val s2 = if (t2 >= 0.0) {
-                val envSharp2 = exp(-t2 * 260.0)
-                val envBody2 = exp(-t2 * 115.0)
-                bpSnap.process(white) * envSharp2 * 2.8 +
-                    bpMid.process(white) * exp(-t2 * 150.0) * 1.7 +
-                    bpBody.process(white) * envBody2 * 1.35 +
-                    sin(2 * PI * 4900 * t2) * envSharp2 * 0.35
+            // Stage 2: Damped cloth curtain stop (26ms)
+            val t2 = t - 0.026
+            val cloth = if (t2 >= 0.0) {
+                val env2 = exp(-t2 * 95.0)
+                bpCloth.process(white) * env2 * 2.0 +
+                    bpBright.process(white) * exp(-t2 * 185.0) * 1.6 +
+                    bpBody.process(white) * exp(-t2 * 78.0) * 1.9 +
+                    sin(2 * PI * 225 * t2) * exp(-t2 * 95.0) * 0.55
             } else 0.0
 
-            // Stage 3: Tiny metallic spring settle (54ms)
-            val t3 = t - 0.054
-            val s3 = if (t3 >= 0.0) {
-                (bpSnap.process(white) * 1.2 + sin(2 * PI * 7600 * t3) * 0.25) * exp(-t3 * 360.0)
+            // Stage 3: Tiny brass settle (60ms)
+            val t3 = t - 0.060
+            val settle = if (t3 >= 0.0) {
+                (bpBright.process(white) * 0.9 + sin(2 * PI * 1850 * t3) * 0.25) * exp(-t3 * 190.0)
             } else 0.0
 
-            buf[i] = s1 + s2 + s3
+            buf[i] = click1 + cloth + settle
         }
         return normalizeAndBoost(buf, drive = 2.5)
     }
 
     /**
-     * Crisp SLR Mirror (Nikon FM2): punchy mechanical mirror slap + brilliant high-frequency titanium curtain snap.
+     * Classic mechanical SLR (Nikon FM2): unmistakably bold 3-stage mirror slap + bright titanium snap + return.
      */
-    private fun synthesizeCrispSlrMirror(): ShortArray {
-        val len = (SAMPLE_RATE * 0.165).toInt()
+    private fun synthesizeSlrMirror(): ShortArray {
+        val len = (SAMPLE_RATE * 0.215).toInt()
         val buf = DoubleArray(len)
-        val rng = Random(322)
-        val hpCrisp = BiquadHighpass(SAMPLE_RATE.toDouble(), 5200.0, 0.85)
-        val bpBlade = BiquadBandpass(SAMPLE_RATE.toDouble(), 6400.0, 1.9)
-        val bpMid = BiquadBandpass(SAMPLE_RATE.toDouble(), 2300.0, 1.7)
-        val bpPunch = BiquadBandpass(SAMPLE_RATE.toDouble(), 240.0, 1.7)
+        val rng = Random(202)
+        val bpLow = BiquadBandpass(SAMPLE_RATE.toDouble(), 195.0, 1.5)
+        val bpMid = BiquadBandpass(SAMPLE_RATE.toDouble(), 1800.0, 1.8)
+        val bpCrisp = BiquadBandpass(SAMPLE_RATE.toDouble(), 4800.0, 1.8)
+        val bpAir = BiquadBandpass(SAMPLE_RATE.toDouble(), 7600.0, 1.9)
 
         for (i in 0 until len) {
             val t = i.toDouble() / SAMPLE_RATE
             val white = rng.nextDouble() * 2.0 - 1.0
 
-            // 1. Mirror slap up with crisp initial latch (0ms)
-            val s1 = bpPunch.process(white) * exp(-t * 95.0) * 2.2 +
-                hpCrisp.process(white) * exp(-t * 280.0) * 2.5 +
-                sin(2 * PI * 185 * t) * exp(-t * 100.0) * 0.55
+            // 1. Heavy mirror slap up (0ms)
+            val s1 = (bpLow.process(white) * 3.1 + sin(2 * PI * 155 * t) * 0.85 + bpMid.process(white) * 1.1) *
+                exp(-t * 75.0)
 
-            // 2. Titanium blade crisp snap (30ms)
-            val t2 = t - 0.030
+            // 2. Bright titanium shutter blade snap (36ms)
+            val t2 = t - 0.036
             val s2 = if (t2 >= 0.0) {
-                hpCrisp.process(white) * exp(-t2 * 240.0) * 4.2 +
-                    bpBlade.process(white) * exp(-t2 * 210.0) * 3.6 +
-                    bpMid.process(white) * exp(-t2 * 165.0) * 2.0 +
-                    sin(2 * PI * 7200 * t2) * exp(-t2 * 300.0) * 0.50
+                (bpAir.process(white) * 3.0 + bpCrisp.process(white) * 3.2 + bpMid.process(white) * 2.0 +
+                    sin(2 * PI * 3600 * t2) * 0.50) * exp(-t2 * 125.0)
             } else 0.0
 
-            // 3. Mirror return clack (82ms)
-            val t3 = t - 0.082
+            // 3. Solid mirror return clack (102ms)
+            val t3 = t - 0.102
             val s3 = if (t3 >= 0.0) {
-                bpPunch.process(white) * exp(-t3 * 110.0) * 1.4 +
-                    hpCrisp.process(white) * exp(-t3 * 240.0) * 2.2 +
-                    bpMid.process(white) * exp(-t3 * 160.0) * 1.4
+                (bpLow.process(white) * 2.0 + bpMid.process(white) * 1.6 + bpCrisp.process(white) * 1.5 +
+                    sin(2 * PI * 245 * t3) * 0.60) * exp(-t3 * 88.0)
             } else 0.0
 
             buf[i] = s1 + s2 + s3
         }
-        return normalizeAndBoost(buf, drive = 2.7)
+        return normalizeAndBoost(buf, drive = 2.8)
     }
 
     /**
-     * Crisp Hasselblad Leaf Shutter: surgical high-frequency metallic watchwork double-click.
+     * Hasselblad 500C/M Leaf Shutter: distinctively high-pitched, taut, watch-like metallic snap.
      */
-    private fun synthesizeCrispLeafShutter(): ShortArray {
-        val len = (SAMPLE_RATE * 0.110).toInt()
+    private fun synthesizeLeafShutter(): ShortArray {
+        val len = (SAMPLE_RATE * 0.130).toInt()
         val buf = DoubleArray(len)
-        val rng = Random(333)
-        val hpMetal = BiquadHighpass(SAMPLE_RATE.toDouble(), 6200.0, 1.0)
-        val bpPing = BiquadBandpass(SAMPLE_RATE.toDouble(), 8800.0, 2.5)
-        val bpBox = BiquadBandpass(SAMPLE_RATE.toDouble(), 1100.0, 2.0)
+        val rng = Random(303)
+        val bpBlade = BiquadBandpass(SAMPLE_RATE.toDouble(), 5600.0, 2.3)
+        val bpSpark = BiquadBandpass(SAMPLE_RATE.toDouble(), 8600.0, 2.2)
+        val bpBox = BiquadBandpass(SAMPLE_RATE.toDouble(), 620.0, 2.2)
 
         for (i in 0 until len) {
             val t = i.toDouble() / SAMPLE_RATE
             val white = rng.nextDouble() * 2.0 - 1.0
 
-            val p1 = (hpMetal.process(white) * 4.0 + bpPing.process(white) * 3.5 + sin(2 * PI * 8200 * t) * 0.55) *
-                exp(-t * 320.0) + bpBox.process(white) * exp(-t * 160.0) * 1.2
+            // Primary high-speed leaf close (0ms)
+            val p1 = (bpSpark.process(white) * 3.2 + bpBlade.process(white) * 3.4 +
+                sin(2 * PI * 4400 * t) * 0.60 + bpBox.process(white) * 1.5) * exp(-t * 155.0)
 
-            val t2 = t - 0.020
+            // Secondary crisp metallic reopen (24ms)
+            val t2 = t - 0.024
             val p2 = if (t2 >= 0.0) {
-                (hpMetal.process(white) * 3.2 + bpPing.process(white) * 2.8 + sin(2 * PI * 6400 * t2) * 0.45) *
-                    exp(-t2 * 260.0) + bpBox.process(white) * exp(-t2 * 140.0) * 0.9
+                (bpSpark.process(white) * 2.6 + bpBlade.process(white) * 2.5 +
+                    sin(2 * PI * 3150 * t2) * 0.50 + sin(2 * PI * 480 * t2) * 0.45) * exp(-t2 * 120.0)
             } else 0.0
 
             buf[i] = p1 + p2
         }
-        return normalizeAndBoost(buf, drive = 2.5)
+        return normalizeAndBoost(buf, drive = 2.6)
     }
 
     /**
-     * Standard compact (~205ms) mechanical 35mm film-advance ratchet pull.
-     * Crisp high-frequency micro-gear clicks + light film glide, short enough to never overlap.
+     * Subtle, compact (~175ms) mechanical film-advance ratchet tail.
      */
-    private fun synthesizeCompactFilmWind(): ShortArray {
-        val len = (SAMPLE_RATE * 0.205).toInt()
+    private fun synthesizeSubtleFilmWind(): ShortArray {
+        val len = (SAMPLE_RATE * 0.175).toInt()
         val buf = DoubleArray(len)
-        val rng = Random(344)
-        val hpRatchet = BiquadHighpass(SAMPLE_RATE.toDouble(), 4600.0, 1.0)
-        val bpTooth = BiquadBandpass(SAMPLE_RATE.toDouble(), 6200.0, 2.8)
-        val bpGlide = BiquadBandpass(SAMPLE_RATE.toDouble(), 1800.0, 1.6)
-
-        // 6 tight mechanical ratchet clicks with realistic acceleration/stop
-        val clickTimes = doubleArrayOf(0.000, 0.028, 0.056, 0.086, 0.118, 0.154)
+        val rng = Random(444)
+        val bpTooth = BiquadBandpass(SAMPLE_RATE.toDouble(), 4200.0, 2.5)
+        val bpGlide = BiquadBandpass(SAMPLE_RATE.toDouble(), 1500.0, 1.6)
+        val clickTimes = doubleArrayOf(0.000, 0.030, 0.060, 0.092, 0.126)
 
         for (i in 0 until len) {
             val t = i.toDouble() / SAMPLE_RATE
             val white = rng.nextDouble() * 2.0 - 1.0
-
             var clicks = 0.0
-            for (idx in clickTimes.indices) {
-                val dt = t - clickTimes[idx]
-                if (dt >= 0.0 && dt < 0.025) {
-                    // Final stop click is slightly firmer
-                    val weight = if (idx == clickTimes.lastIndex) 1.35 else 1.0
-                    val env = exp(-dt * 340.0)
-                    clicks += (hpRatchet.process(white) * 2.4 + bpTooth.process(white) * 2.8 +
-                        sin(2 * PI * (5600 + idx * 140) * dt) * 0.35) * env * weight
+            for (tt in clickTimes) {
+                val dt = t - tt
+                if (dt >= 0.0 && dt < 0.024) {
+                    clicks += (bpTooth.process(white) * 2.2 + sin(2 * PI * 3600 * dt) * 0.25) * exp(-dt * 280.0)
                 }
             }
-
-            // Delicate film-strip transport whisper
-            val bedEnv = if (t < 0.17) sin(PI * (t / 0.17)) else 0.0
-            val bed = bpGlide.process(white) * bedEnv * 0.55
-
-            buf[i] = clicks + bed
+            val bedEnv = if (t < 0.15) sin(PI * (t / 0.15)) else 0.0
+            buf[i] = clicks + bpGlide.process(white) * bedEnv * 0.45
         }
-        return normalizeAndBoost(buf, drive = 2.1)
+        return normalizeAndBoost(buf, drive = 1.6)
     }
 
     private fun normalizeAndBoost(samples: DoubleArray, drive: Double): ShortArray {
@@ -370,39 +340,6 @@ class ShutterFeedbackEngine(private val context: Context) {
             b0 = alpha / a0
             b1 = 0.0
             b2 = -alpha / a0
-            a1 = (-2.0 * cosW0) / a0
-            a2 = (1.0 - alpha) / a0
-        }
-
-        fun process(x: Double): Double {
-            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-            x2 = x1
-            x1 = x
-            y2 = y1
-            y1 = y
-            return y
-        }
-    }
-
-    private class BiquadHighpass(sampleRate: Double, freq: Double, q: Double) {
-        private val b0: Double
-        private val b1: Double
-        private val b2: Double
-        private val a1: Double
-        private val a2: Double
-        private var x1 = 0.0
-        private var x2 = 0.0
-        private var y1 = 0.0
-        private var y2 = 0.0
-
-        init {
-            val w0 = 2.0 * PI * freq / sampleRate
-            val alpha = sin(w0) / (2.0 * q)
-            val cosW0 = cos(w0)
-            val a0 = 1.0 + alpha
-            b0 = ((1.0 + cosW0) / 2.0) / a0
-            b1 = (-(1.0 + cosW0)) / a0
-            b2 = ((1.0 + cosW0) / 2.0) / a0
             a1 = (-2.0 * cosW0) / a0
             a2 = (1.0 - alpha) / a0
         }

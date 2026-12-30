@@ -6,6 +6,7 @@ import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.view.TextureView
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -98,6 +99,7 @@ import com.ishot.app.camera.LensFacingMode
 import com.ishot.app.render.FilmColorScience
 import com.ishot.app.render.FilmPhotoProcessor
 import com.ishot.app.render.FrameStyle
+import com.ishot.app.render.SignatureAnchor
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.exp
@@ -129,6 +131,7 @@ fun CameraScreen(
     var activeSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
     var previewBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    var sigTextSize by remember { mutableStateOf(IntSize.Zero) }
     var showShutterBlink by remember { mutableStateOf(false) }
     var shutterPressedAnim by remember { mutableStateOf(false) }
 
@@ -152,6 +155,14 @@ fun CameraScreen(
     val latestZoom by rememberUpdatedState(settings.zoomRatio)
     val latestCaps by rememberUpdatedState(capabilities)
     val latestHaptics by rememberUpdatedState(studio.hapticsEnabled)
+
+    // System back gesture/button handling: navigate back inside app instead of exiting to launcher
+    BackHandler(enabled = showSettingsPage) {
+        showSettingsPage = false
+    }
+    BackHandler(enabled = !showSettingsPage && dockMode != BottomDockMode.SHUTTER) {
+        dockMode = BottomDockMode.SHUTTER
+    }
 
     fun touchActivity() {
         lastUserActivityMs = System.currentTimeMillis()
@@ -431,32 +442,46 @@ fun CameraScreen(
                     }
                 }
 
-                // Live signature placement guide
+                // Live signature placement guide — matches FilmPhotoProcessor.drawSignature 1:1
                 if (studio.signature.enabled && studio.signature.text.isNotBlank() && previewBoxSize.width > 0) {
                     val sig = studio.signature
                     val tf = remember(sig.font) { FilmPhotoProcessor.loadSignatureTypeface(context, sig.font) }
-                    val normX = (sig.anchor.baseX + sig.offsetX).coerceIn(0.08f, 0.92f)
-                    val normY = (sig.anchor.baseY + sig.offsetY).coerceIn(0.08f, 0.92f)
-                    Box(modifier = Modifier.fillMaxSize().padding(10.dp)) {
-                        Text(
-                            text = sig.text,
-                            style = TextStyle(
-                                fontFamily = FontFamily(tf),
-                                fontSize = (18f * sig.scale).sp,
-                                color = iShotColors.SilverCream.copy(alpha = (sig.alpha * 0.78f).coerceIn(0.25f, 0.85f))
-                            ),
-                            modifier = Modifier.offset {
-                                IntOffset(
-                                    x = ((previewBoxSize.width * normX) - previewBoxSize.width * 0.14f)
-                                        .roundToInt()
-                                        .coerceIn(0, (previewBoxSize.width - 140).coerceAtLeast(0)),
-                                    y = ((previewBoxSize.height * normY) - 42)
-                                        .roundToInt()
-                                        .coerceIn(0, (previewBoxSize.height - 64).coerceAtLeast(0))
-                                )
-                            }
-                        )
+                    val w = previewBoxSize.width.toFloat()
+                    val h = previewBoxSize.height.toFloat()
+                    val shortEdge = minOf(w, h)
+                    val densityLocal = LocalDensity.current
+                    val scaledSp = with(densityLocal) {
+                        (shortEdge * 0.056f * sig.scale.coerceIn(0.6f, 1.8f)).toSp()
                     }
+                    val normX = (sig.anchor.baseX + sig.offsetX).coerceIn(0.06f, 0.94f)
+                    val normY = (sig.anchor.baseY + sig.offsetY).coerceIn(0.06f, 0.95f)
+                    val margin = w * 0.04f
+                    val tw = sigTextSize.width.toFloat()
+                    val th = sigTextSize.height.toFloat()
+                    val anchorPx = w * normX
+                    val drawX = when (sig.anchor) {
+                        SignatureAnchor.BOTTOM_LEFT, SignatureAnchor.TOP_LEFT ->
+                            anchorPx.coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                        SignatureAnchor.BOTTOM_RIGHT, SignatureAnchor.TOP_RIGHT ->
+                            (anchorPx - tw).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                        SignatureAnchor.BOTTOM_CENTER ->
+                            (anchorPx - tw / 2f).coerceIn(margin, (w - margin - tw).coerceAtLeast(margin))
+                    }
+                    val drawY = (h * normY - th * 0.80f)
+                        .coerceIn(margin * 0.5f, (h - th - margin * 0.5f).coerceAtLeast(0f))
+
+                    Text(
+                        text = sig.text,
+                        maxLines = 1,
+                        style = TextStyle(
+                            fontFamily = FontFamily(tf),
+                            fontSize = scaledSp,
+                            color = iShotColors.SilverCream.copy(alpha = (sig.alpha * 0.88f).coerceIn(0.30f, 0.95f))
+                        ),
+                        modifier = Modifier
+                            .onSizeChanged { sigTextSize = it }
+                            .offset { IntOffset(drawX.roundToInt(), drawY.roundToInt()) }
+                    )
                 }
 
                 // Corner-bracket focus reticle
@@ -660,7 +685,7 @@ fun CameraScreen(
                                     feedbackEngine.playShutter(
                                         style = studio.shutterSound,
                                         hapticsEnabled = studio.hapticsEnabled,
-                                        includeFilmWind = true
+                                        includeFilmWind = studio.filmWindSoundEnabled
                                     )
                                     controller.takePhoto()
                                 },
@@ -752,7 +777,7 @@ fun CameraScreen(
                     feedbackEngine.playShutter(
                         style = style,
                         hapticsEnabled = studio.hapticsEnabled,
-                        includeFilmWind = true
+                        includeFilmWind = false
                     )
                 },
                 onTickHaptic = { feedbackEngine.triggerTickHaptic(studio.hapticsEnabled) },

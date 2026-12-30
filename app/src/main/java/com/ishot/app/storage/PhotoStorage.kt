@@ -58,7 +58,7 @@ object PhotoStorage {
             val eq35mm = lensSpec.eq35mm
             val marketModel = DeviceModelResolver.getMarketModel()
 
-            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio)
+            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio) || settings.proXdrEnabled
 
             val finalBytes = if (needsProcess) {
                 val frameInfo = FrameExifInfo(
@@ -74,7 +74,8 @@ object PhotoStorage {
                     context = context,
                     rawJpegBytes = jpegBytes,
                     studio = studio,
-                    exifInfo = frameInfo
+                    exifInfo = frameInfo,
+                    proXdrEnabled = settings.proXdrEnabled
                 )
             } else {
                 jpegBytes

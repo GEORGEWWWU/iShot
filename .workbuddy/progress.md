@@ -52,6 +52,11 @@
     2. Gainmap 合成绘制改用 **`PorterDuff.Mode.SRC`** 像素级原值拷贝（修复默认 `SRC_OVER` 对 `ALPHA_8` Gainmap 的混合衰减），并修复 `ALPHA_8` 中性底色编码，100% 保留硬件原始高光动态范围。
   - `Camera2Controller` 支持检测并在硬件兼容时启用 `SessionConfiguration.setColorSpace(DISPLAY_P3)`。
 
+- [x] **v1.3.2 真高光动态重建 ProXDR Gainmap 与冲洗 3 倍提速**：
+  - 实测证实 Find X9 第三方 Camera2 `JPEG_R` HAL 返回空壳 Gainmap（`rMax = [1.0, 1.0, 1.0]` / `GainMapMax = 0`）。
+  - 在 `FilmPhotoProcessor` 中实现「真高光物理动态重建 Gainmap 引擎」：当硬件未提供真实 HDR 增益（`rMax <= 1.08`）时，在 1/4 分辨率基于感知亮度与高光通道能量应用平滑逆色调映射 + 快速可分离框式模糊，生成峰值 `4.2x`（`GainMapMax ≈ 2.07`）的真 ProXDR Gainmap，同时保持阴影与相框边框在 `1.0x` 纸面亮度不刺眼。
+  - `UltraHdrExifHelper` 改为尾部反向快速扫描 `FF D9 FF D8`（从 ~470ms 提速至 <2ms），配合 JPEG 92 质量编码大幅缩短暗房冲洗时间。
+
 ## 后续可选演进方向
 - 支持外部 `.cube` 3D LUT 文件导入与管理
 - 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

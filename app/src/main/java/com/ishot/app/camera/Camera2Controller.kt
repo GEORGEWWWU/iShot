@@ -357,8 +357,9 @@ class Camera2Controller(private val context: Context) {
 
             try {
                 val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    // Do NOT mix 8-bit STANDARD previewSurface into 10-bit HLG10 JPEG_R still capture request,
+                    // otherwise MediaTek HAL downgrades JPEG_R to an empty GainMapMax=0 dummy gainmap!
                     addTarget(reader.surface)
-                    previewSurface?.let { addTarget(it) }
                     applyCommonControls(this, caps, captureSettings)
                     set(CaptureRequest.JPEG_QUALITY, 98.toByte())
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(caps))
@@ -584,13 +585,13 @@ class Camera2Controller(private val context: Context) {
             val previewConfig = OutputConfiguration(pSurface).apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     dynamicRangeProfile = DynamicRangeProfiles.STANDARD
+                    streamUseCase = CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW.toLong()
                 }
             }
             val captureConfig = OutputConfiguration(reader.surface).apply {
-                if (useProXdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    dynamicRangeProfile = caps.recommendedHdrProfile
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    dynamicRangeProfile = DynamicRangeProfiles.STANDARD
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    dynamicRangeProfile = if (useProXdr) caps.recommendedHdrProfile else DynamicRangeProfiles.STANDARD
+                    streamUseCase = CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_STILL_CAPTURE.toLong()
                 }
             }
             val outputs = listOf(previewConfig, captureConfig)

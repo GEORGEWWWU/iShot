@@ -120,6 +120,15 @@ private const val IDLE_SLEEP_TIMEOUT_MS = 45_000L
 /**
  * Formats camera zoom ratio into authentic 35mm equivalent focal length (e.g. 15mm, 24mm, 50mm, 73mm).
  */
+private fun formatCompactZoom(zoomRatio: Float): String {
+    return when {
+        abs(zoomRatio - 0.6f) < 0.04f -> "0.6x"
+        abs(zoomRatio - 1.0f) < 0.04f -> "1x"
+        abs(zoomRatio - 3.0f) < 0.06f -> "3x"
+        else -> "${"%.1f".format(zoomRatio)}x"
+    }
+}
+
 private fun formatFocalMm(zoomRatio: Float, baseEq35mm: Int = 24): String {
     val mm = when {
         abs(zoomRatio - 0.6f) < 0.04f -> 15
@@ -539,6 +548,7 @@ fun CameraScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = if (studio.aspectRatio == AspectRatioMode.RATIO_FULL) 92.dp else 12.dp)
             ) {
+                    val isRotated = deviceOrientationDeg == 90 || deviceOrientationDeg == 270
                     Surface(
                         color = iShotColors.ObsidianBlack.copy(alpha = 0.68f),
                         shape = RoundedCornerShape(14.dp),
@@ -546,14 +556,18 @@ fun CameraScreen(
                         modifier = Modifier.rotate(controlRotation)
                     ) {
                         Text(
-                            text = formatFocalMm(settings.zoomRatio, capabilities?.defaultLensSpec?.eq35mm ?: 24),
-                        color = iShotColors.FilmAmber,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
+                            text = if (isRotated) {
+                                formatCompactZoom(settings.zoomRatio)
+                            } else {
+                                formatFocalMm(settings.zoomRatio, capabilities?.defaultLensSpec?.eq35mm ?: 24)
+                            },
+                            color = iShotColors.FilmAmber,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
             }
 
             // Optical shutter blackout blink
@@ -1036,12 +1050,21 @@ private fun ShutterMainDock(
                                 abs(settings.zoomRatio - presets[idx].ratio)
                             } ?: 1
 
+                            val isRotated = abs(controlRotation) > 45f
                             presets.forEachIndexed { idx, preset ->
                                 val selected = idx == closestIdx
-                                val label = if (selected && abs(settings.zoomRatio - preset.ratio) >= 0.08f) {
-                                    formatFocalMm(settings.zoomRatio, baseEq)
+                                val label = if (isRotated) {
+                                    if (selected && abs(settings.zoomRatio - preset.ratio) >= 0.08f) {
+                                        formatCompactZoom(settings.zoomRatio)
+                                    } else {
+                                        formatCompactZoom(preset.ratio)
+                                    }
                                 } else {
-                                    preset.label
+                                    if (selected && abs(settings.zoomRatio - preset.ratio) >= 0.08f) {
+                                        formatFocalMm(settings.zoomRatio, baseEq)
+                                    } else {
+                                        preset.label
+                                    }
                                 }
                                 Surface(
                                     color = if (selected) activePillBg else Color.Transparent,
@@ -1062,7 +1085,7 @@ private fun ShutterMainDock(
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                                         modifier = Modifier
                                             .rotate(controlRotation)
-                                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                                            .padding(horizontal = if (isRotated) 9.dp else 11.dp, vertical = 5.dp)
                                     )
                                 }
                             }

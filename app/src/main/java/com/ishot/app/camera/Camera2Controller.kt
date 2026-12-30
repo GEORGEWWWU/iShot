@@ -211,9 +211,14 @@ class Camera2Controller(private val context: Context) {
 
     fun updateDeviceOrientation(orientationDegrees: Int) {
         if (orientationDegrees == -1) return
-        val snapped = ((orientationDegrees + 45) / 90 * 90) % 360
-        if (_deviceOrientationDeg.value != snapped) {
-            _deviceOrientationDeg.value = snapped
+        // Use hysteresis (55 deg threshold) for instant, jitter-free rotation detection
+        val current = _deviceOrientationDeg.value
+        val diff = kotlin.math.abs(orientationDegrees - current).let { if (it > 180) 360 - it else it }
+        if (diff >= 55) {
+            val snapped = ((orientationDegrees + 45) / 90 * 90) % 360
+            if (current != snapped) {
+                _deviceOrientationDeg.value = snapped
+            }
         }
     }
 

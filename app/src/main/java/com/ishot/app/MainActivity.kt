@@ -2,6 +2,7 @@ package com.ishot.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
@@ -53,7 +54,7 @@ class MainActivity : ComponentActivity() {
 
         cameraController = Camera2Controller(applicationContext)
         feedbackEngine = ShutterFeedbackEngine(applicationContext)
-        orientationListener = object : OrientationEventListener(this) {
+        orientationListener = object : OrientationEventListener(this, SensorManager.SENSOR_DELAY_UI) {
             override fun onOrientationChanged(orientation: Int) {
                 cameraController.updateDeviceOrientation(orientation)
             }

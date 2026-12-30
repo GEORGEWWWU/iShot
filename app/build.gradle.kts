@@ -12,8 +12,8 @@ android {
         applicationId = "com.ishot.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.0.3"
+        versionCode = 100
+        versionName = "1.0.0"
     }
 
     buildTypes {

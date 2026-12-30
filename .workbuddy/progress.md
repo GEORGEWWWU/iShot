@@ -1,0 +1,35 @@
+# 开发进度记录 (iShot)
+
+## 当前阶段
+- **阶段 1（已完成）**：最小项目搭建 + 编译安装 + OPPO Find X9 真机 Camera2 硬件探测
+- **阶段 2（已完成）**：核心拍照闭环（Camera2 实时取景 + 0.6x/1x/3x 焦段 + 前置切换 + 原生 4096×3072 / ProXDR 拍照 + ISO/快门/EV 硬件直通 + MediaStore 直存 `DCIM/iShot` + `OPPO Find X9` 真实 EXIF）
+- **最终阶段 v1.0.0（已完成）**：UI/UX 模拟胶片相机产品化重构（极简首页 + 二级工作台 + GPU 胶卷滤镜 + 6 款相框 + 4 款手写自定义签名 + 4 款机械快门声与线性马达反馈 + 自适应矢量 Logo + `iShotDesign.md`）
+
+## 已完成
+- [x] 最小化便携环境配置完成并已迁移至 `I:\AndroidMinimal`（JDK 17、cmdline-tools、platform-tools、android-35、build-tools）
+- [x] 项目根目录已迁移并重命名为 `I:\A_Kotlin\iShot`（应用名 `iShot`，包名 `com.ishot.app`，C 盘旧目录已彻底清理）
+- [x] 打通 OPPO Find X9（`PLJ110`，Android 17 / ColorOS V17.0.0）USB 调试与 `adb install`
+- [x] 完成 Kotlin + Jetpack Compose 最小项目搭建并首次编译安装成功
+- [x] 实测获取 Find X9 第三方 Camera2 全部能力报告（详见 `device-findx9.md`）
+- [x] **阶段 2 完成**：
+  - `Camera2Controller` + `CameraModels`：基于逻辑多摄 `Camera 0` 实现 3:4 实时取景（`1920×1440`）、`0.6x / 1x / 3x` 变焦直通驱动物理多摄（实时读取 `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`）、前置切换、点击对焦/测光、`AUTO`（EV 曝光补偿）与 `M`（ISO + 快门速度）硬件直通。
+  - **原生 ProXDR（Ultra HDR / `ImageFormat.JPEG_R` + `HLG10`）**：支持 Find X9 原生 `4096×3072`（后置）/ `3264×2448`（前置）`JPEG_R` 硬件直出，并在控制栏提供 `ProXDR` 开关（默认开启，异常自动回退 SDR）。
+  - `PhotoStorage` + `DeviceModelResolver` + `UltraHdrExifHelper`：自动解析市场型号名称（`ro.vendor.oplus.market.name` → `OPPO Find X9`）写入 EXIF `Model`；写入真实 `TotalCaptureResult` EXIF 时完整保留 Ultra HDR Gainmap 尾段并修正 APP2 MPF 偏移量，通过 MediaStore 免权限直存 `DCIM/iShot`。
+  - `CameraScreen` + `MainActivity`：Jetpack Compose 取景器、实时硬件测光 HUD、焦段/ProXDR/曝光控制栏与阶段 1 硬件探测弹窗入口。
+  - Find X9 真机编译安装与 ProXDR 会话验证通过（`Opened cam=0 (BACK) maxJPEG=4096x3072 maxJPEGR=4096x3072 proXDR=true`、`CaptureSession configured (proXdr=true, 4096x3072)`）。
+- [x] **最终阶段 v1.0.0 产品化完成**：
+  - 产出设计规范文档 `I:\A_Kotlin\iShot\iShotDesign.md`（参考 Leica LUX / Halide Mark II / 现代极简胶片设计语言）。
+  - 设计全矢量自适应桌面 Logo（`ic_launcher_foreground.xml` / `ic_launcher_background.xml`：暗房哑光黑镜筒 + 光学镀膜反光弧 + 旁轴红点）。
+  - `ShutterFeedbackEngine`：程序化合成 3 款高保真机械快门声（旁轴布帘 / 单反反光板 / 中画幅镜间）+ 静音模式，配合 `SoundPool` 低延迟播放与 `VibrationEffect` 线性马达震动。
+  - `FilmModels` + `FilmPhotoProcessor`：7 款经典胶卷实时 GPU `RenderEffect` 预览与高画质成片渲染（强度/银盐颗粒/暗角/色温微调）；6 款相框（无相框原生 ProXDR / 画廊白边 / 暗房黑边 / 宝丽来 / 35mm 齿孔 / 极简底栏）；自定义艺术签名（内置 4 款极轻量 OFL 英文手写字体 `Sacramento`、`Alex Brush`、`Great Vibes`、`Allura`，支持 5 个锚点 + X/Y 自由微调、字号与透明度调节及局部亮度自适应墨水色）。
+  - `CameraScreen` + `StudioSheet`：重构极简主取景界面（去实体化、零冗余控件、光学暗帘快门动画、暗房冲印呼吸态与缩略图翻入），全部专业参数优雅收纳至 4 模块二级底部抽屉（胶卷 / 曝光 / 相框与签名 / 机身）。
+
+- [x] **v1.1.0 体验深度重构完成**：
+  - **原创自绘胶片相框**：清晰区分「基础相框（3 款）」与「原创自绘胶片相框（5 款：35mm 双色边码齿孔、哈苏 6×7 V 型缺口暗盒压片、暗房红蜡笔接触印样、135 反转片压痕幻灯夹、精密机械镜头景深刻度尺）」。
+  - **全量设置持久化**（`SettingsStore`）：签名文本/字体/位置/缩放/浓度、胶卷与滤镜微调、相框、快门声、ProXDR、震动、网格改动即落盘，重启 100% 自动恢复。
+  - **高响度逼真机械快门声**（`ShutterFeedbackEngine` v2）：切换 `USAGE_MEDIA` + 二阶 Biquad 谐振带通滤波 + 软限幅响度增强，提供 5 款快门模式（旁轴布帘 M / 单反反光板 FM2 / 中画幅镜间 500C / 机械快门+棘轮过片 / 静音）。
+  - **单入口单职责交互重构**：消除重复入口——右上角唯一「设置」进入独立全屏设置页（`SettingsPage`），底部「曝光」仅展开单行硬件曝光条，底栏「胶卷」仅负责胶卷色彩与自绘相框（`FilmLookSheet`）。
+
+## 后续可选演进方向
+- 支持外部 `.cube` 3D LUT 文件导入与管理
+- 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

@@ -1,0 +1,805 @@
+package com.ishot.app.render
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+data class FrameExifInfo(
+    val modelName: String,
+    val eq35mm: Int,
+    val aperture: Float,
+    val shutterText: String,
+    val isoText: String,
+    val filmLabel: String,
+    val captureDate: Date
+)
+
+object FilmPhotoProcessor {
+
+    private val fontCache = HashMap<SignatureFont, Typeface>()
+    private var cachedGrainTile: Bitmap? = null
+
+    fun loadSignatureTypeface(context: Context, font: SignatureFont): Typeface {
+        return fontCache.getOrPut(font) {
+            runCatching {
+                Typeface.createFromAsset(context.assets, font.assetPath)
+            }.getOrDefault(Typeface.SERIF)
+        }
+    }
+
+    fun needsPixelProcessing(studio: StudioConfig): Boolean {
+        return !studio.filter.isIdentity ||
+            studio.frame != FrameStyle.NONE ||
+            (studio.signature.enabled && studio.signature.text.isNotBlank())
+    }
+
+    /**
+     * Applies film color grading, grain, vignette, selected frame, and custom signature.
+     * Returns newly encoded high-quality JPEG bytes (upright orientation already applied).
+     */
+    fun processJpeg(
+        context: Context,
+        rawJpegBytes: ByteArray,
+        studio: StudioConfig,
+        exifInfo: FrameExifInfo
+    ): ByteArray {
+        val orientation = readExifOrientation(rawJpegBytes)
+        val decoded = BitmapFactory.decodeByteArray(rawJpegBytes, 0, rawJpegBytes.size)
+            ?: return rawJpegBytes
+
+        val upright = applyOrientation(decoded, orientation)
+        if (upright !== decoded) {
+            decoded.recycle()
+        }
+
+        // Step 1: Film LUT color matrix + grain + vignette on the photo itself
+        val graded = Bitmap.createBitmap(upright.width, upright.height, Bitmap.Config.ARGB_8888)
+        val photoCanvas = Canvas(graded)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        if (!studio.filter.isIdentity) {
+            paint.colorFilter = ColorMatrixColorFilter(FilmColorScience.buildColorMatrix(studio.filter))
+        }
+        photoCanvas.drawBitmap(upright, 0f, 0f, paint)
+        upright.recycle()
+
+        if (studio.filter.grain > 0.01f) {
+            drawFilmGrain(photoCanvas, graded.width, graded.height, studio.filter.grain)
+        }
+        if (studio.filter.vignette > 0.01f) {
+            drawVignette(photoCanvas, graded.width, graded.height, studio.filter.vignette)
+        }
+
+        // Step 2: Compose frame (or keep full bleed)
+        val finalBitmap = if (studio.frame == FrameStyle.NONE) {
+            graded
+        } else {
+            val framed = composeFrame(graded, studio.frame, exifInfo)
+            graded.recycle()
+            framed
+        }
+
+        // Step 3: Overlay custom signature at user-configured position
+        if (studio.signature.enabled && studio.signature.text.isNotBlank()) {
+            drawSignature(
+                context = context,
+                bitmap = finalBitmap,
+                config = studio.signature,
+                frameStyle = studio.frame
+            )
+        }
+
+        val out = ByteArrayOutputStream()
+        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+        finalBitmap.recycle()
+        return out.toByteArray()
+    }
+
+    private fun drawFilmGrain(canvas: Canvas, width: Int, height: Int, amount: Float) {
+        val tile = getOrCreateGrainTile()
+        val shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        val matrix = Matrix().apply {
+            val scale = (minOf(width, height) / 1400f).coerceAtLeast(1.2f)
+            setScale(scale, scale)
+        }
+        shader.setLocalMatrix(matrix)
+        val grainPaint = Paint().apply {
+            this.shader = shader
+            alpha = (amount.coerceIn(0f, 1f) * 68f).roundToInt()
+        }
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), grainPaint)
+    }
+
+    private fun getOrCreateGrainTile(): Bitmap {
+        cachedGrainTile?.let { return it }
+        val size = 256
+        val pixels = IntArray(size * size)
+        val rng = Random(2026)
+        for (i in pixels.indices) {
+            val v = rng.nextInt(256)
+            // Subtle monochromatic film silver halide grain
+            val a = if (v > 128) (v - 128) * 2 else (128 - v) * 2
+            val tone = if (v > 128) 245 else 16
+            pixels[i] = Color.argb((a * 0.55f).roundToInt().coerceIn(0, 255), tone, tone, tone)
+        }
+        return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888).also {
+            cachedGrainTile = it
+        }
+    }
+
+    private fun drawVignette(canvas: Canvas, width: Int, height: Int, amount: Float) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val radius = hypot(cx.toDouble(), cy.toDouble()).toFloat()
+        val edgeAlpha = (amount.coerceIn(0f, 1f) * 185f).roundToInt()
+        val gradient = RadialGradient(
+            cx,
+            cy,
+            radius,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.TRANSPARENT,
+                Color.argb(edgeAlpha, 0, 0, 0)
+            ),
+            floatArrayOf(0f, 0.54f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = gradient }
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+    }
+
+    private fun composeFrame(photo: Bitmap, style: FrameStyle, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+
+        return when (style) {
+            FrameStyle.NONE -> photo
+
+            FrameStyle.GALLERY_WHITE -> {
+                val side = (shortEdge * 0.055f).roundToInt()
+                val top = side
+                val bottom = (shortEdge * 0.165f).roundToInt()
+                val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+                val c = Canvas(out)
+                c.drawColor(Color.parseColor("#FAF8F4"))
+                c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
+                drawFooterMeta(
+                    canvas = c,
+                    area = RectF(side.toFloat(), (top + ph).toFloat(), (side + pw).toFloat(), out.height.toFloat()),
+                    info = info,
+                    primaryColor = Color.parseColor("#18181B"),
+                    secondaryColor = Color.parseColor("#6E6E76"),
+                    accentColor = Color.parseColor("#C87D28")
+                )
+                out
+            }
+
+            FrameStyle.DARKROOM_BLACK -> {
+                val side = (shortEdge * 0.055f).roundToInt()
+                val top = side
+                val bottom = (shortEdge * 0.165f).roundToInt()
+                val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+                val c = Canvas(out)
+                c.drawColor(Color.parseColor("#0D0D10"))
+                c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
+                // Fine 1px gallery hairline around photo
+                val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#2A2A32")
+                    this.style = Paint.Style.STROKE
+                    strokeWidth = (shortEdge * 0.0015f).coerceAtLeast(2f)
+                }
+                c.drawRect(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat(), linePaint)
+                drawFooterMeta(
+                    canvas = c,
+                    area = RectF(side.toFloat(), (top + ph).toFloat(), (side + pw).toFloat(), out.height.toFloat()),
+                    info = info,
+                    primaryColor = Color.parseColor("#F0EBE1"),
+                    secondaryColor = Color.parseColor("#8A8A94"),
+                    accentColor = Color.parseColor("#E69B3A")
+                )
+                out
+            }
+
+            FrameStyle.FILM_35MM -> drawFilm35mmFrame(photo, info)
+            FrameStyle.MEDIUM_FORMAT_67 -> drawMediumFormat67Frame(photo, info)
+            FrameStyle.CONTACT_SHEET -> drawContactSheetFrame(photo, info)
+            FrameStyle.REVERSAL_SLIDE -> drawReversalSlideFrame(photo, info)
+            FrameStyle.OPTICAL_SCALE -> drawOpticalScaleFrame(photo, info)
+        }
+    }
+
+    private fun drawFilm35mmFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+        val sprocketBand = (shortEdge * 0.105f).roundToInt()
+        val sidePad = (shortEdge * 0.032f).roundToInt()
+        val out = Bitmap.createBitmap(pw + sidePad * 2, ph + sprocketBand * 2, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.parseColor("#0B0B0D"))
+        c.drawBitmap(photo, sidePad.toFloat(), sprocketBand.toFloat(), null)
+
+        // Subtle film rebate inner edge
+        val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1E1E24")
+            style = Paint.Style.STROKE
+            strokeWidth = (shortEdge * 0.0018f).coerceAtLeast(2f)
+        }
+        c.drawRect(sidePad.toFloat(), sprocketBand.toFloat(), (sidePad + pw).toFloat(), (sprocketBand + ph).toFloat(), edgePaint)
+
+        // Sprocket holes with subtle inner bevel highlight
+        val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2A31") }
+        val holeHighlight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#44444E")
+            style = Paint.Style.STROKE
+            strokeWidth = (shortEdge * 0.0012f).coerceAtLeast(1.5f)
+        }
+        val holeW = shortEdge * 0.036f
+        val holeH = sprocketBand * 0.34f
+        val holeR = holeH * 0.24f
+        val step = holeW * 1.92f
+        var x = sidePad + holeW * 0.45f
+        while (x + holeW < out.width - sidePad) {
+            val topRect = RectF(x, sprocketBand * 0.18f, x + holeW, sprocketBand * 0.18f + holeH)
+            val botRect = RectF(x, out.height - sprocketBand * 0.18f - holeH, x + holeW, out.height - sprocketBand * 0.18f)
+            c.drawRoundRect(topRect, holeR, holeR, holePaint)
+            c.drawRoundRect(topRect, holeR, holeR, holeHighlight)
+            c.drawRoundRect(botRect, holeR, holeR, holePaint)
+            c.drawRoundRect(botRect, holeR, holeR, holeHighlight)
+            x += step
+        }
+
+        // Dual-tone Kodak/Fuji style edge code imprints
+        val amberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E89D3C")
+            typeface = Typeface.MONOSPACE
+            textSize = sprocketBand * 0.21f
+            letterSpacing = 0.09f
+        }
+        val dimPaint = Paint(amberPaint).apply {
+            color = Color.parseColor("#A08C68")
+            textAlign = Paint.Align.RIGHT
+        }
+        val dateStr = SimpleDateFormat("yyyy · MM · dd", Locale.US).format(info.captureDate)
+        c.drawText("▶ 36A   iSHOT ${info.filmLabel.uppercase(Locale.US)}   SAFETY FILM", sidePad.toFloat(), sprocketBand * 0.84f, amberPaint)
+        c.drawText("DX 400-36", (sidePad + pw).toFloat(), sprocketBand * 0.84f, dimPaint)
+
+        val botY = sprocketBand + ph + sprocketBand * 0.33f
+        c.drawText("${info.modelName.uppercase(Locale.US)}  ·  ${info.eq35mm}MM  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}", sidePad.toFloat(), botY, amberPaint)
+        c.drawText(dateStr, (sidePad + pw).toFloat(), botY, dimPaint)
+        return out
+    }
+
+    /**
+     * Hand-drawn Medium Format 6x7 film gate rebate frame with iconic Hasselblad V-notches
+     * and warm silver-gelatin cotton paper mount.
+     */
+    private fun drawMediumFormat67Frame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+        val paperSide = (shortEdge * 0.075f).roundToInt()
+        val paperTop = (shortEdge * 0.075f).roundToInt()
+        val paperBottom = (shortEdge * 0.19f).roundToInt()
+        val rebate = (shortEdge * 0.022f).roundToInt()
+
+        val out = Bitmap.createBitmap(
+            pw + (paperSide + rebate) * 2,
+            ph + paperTop + paperBottom + rebate * 2,
+            Bitmap.Config.ARGB_8888
+        )
+        val c = Canvas(out)
+        // Warm museum cotton rag paper
+        c.drawColor(Color.parseColor("#F3EFE7"))
+
+        // Draw darkroom black film gate rebate around photo
+        val gateLeft = paperSide.toFloat()
+        val gateTop = paperTop.toFloat()
+        val gateRight = (paperSide + rebate * 2 + pw).toFloat()
+        val gateBottom = (paperTop + rebate * 2 + ph).toFloat()
+        val gatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D0D10") }
+        c.drawRect(gateLeft, gateTop, gateRight, gateBottom, gatePaint)
+
+        // Draw photo inside rebate
+        val photoLeft = (paperSide + rebate).toFloat()
+        val photoTop = (paperTop + rebate).toFloat()
+        c.drawBitmap(photo, photoLeft, photoTop, null)
+
+        // Hand-draw iconic medium-format dual V-notches cutting slightly into left edge of image
+        val notchSize = shortEdge * 0.014f
+        val notchPath = android.graphics.Path().apply {
+            val y1 = photoTop + ph * 0.14f
+            moveTo(photoLeft - 2f, y1 - notchSize * 0.7f)
+            lineTo(photoLeft + notchSize, y1)
+            lineTo(photoLeft - 2f, y1 + notchSize * 0.7f)
+            close()
+
+            val y2 = photoTop + ph * 0.19f
+            moveTo(photoLeft - 2f, y2 - notchSize * 0.7f)
+            lineTo(photoLeft + notchSize, y2)
+            lineTo(photoLeft - 2f, y2 + notchSize * 0.7f)
+            close()
+        }
+        c.drawPath(notchPath, gatePaint)
+
+        // Subtle organic deckled darkroom edge marks along rebate
+        val rng = Random(67)
+        val dustPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2A30") }
+        for (k in 0..24) {
+            val mx = gateLeft + rng.nextFloat() * (gateRight - gateLeft)
+            c.drawCircle(mx, gateTop + rebate * 0.45f, shortEdge * 0.0012f, dustPaint)
+            c.drawCircle(mx, gateBottom - rebate * 0.45f, shortEdge * 0.0012f, dustPaint)
+        }
+
+        // Fine Swiss-grid museum typography below gate
+        val footerTop = gateBottom + paperBottom * 0.24f
+        val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CFC8BC")
+            strokeWidth = (shortEdge * 0.0014f).coerceAtLeast(1.5f)
+        }
+        c.drawLine(gateLeft, footerTop, gateRight, footerTop, rulePaint)
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#18181B")
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            textSize = paperBottom * 0.20f
+            letterSpacing = 0.06f
+        }
+        val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#6B665D")
+            typeface = Typeface.MONOSPACE
+            textSize = paperBottom * 0.135f
+            letterSpacing = 0.04f
+        }
+        val rightMeta = Paint(metaPaint).apply { textAlign = Paint.Align.RIGHT }
+
+        val row1Y = footerTop + paperBottom * 0.30f
+        val row2Y = footerTop + paperBottom * 0.54f
+        c.drawText(info.modelName.uppercase(Locale.US), gateLeft, row1Y, titlePaint)
+        c.drawText("120 FORMAT · ${info.filmLabel.uppercase(Locale.US)}", gateLeft, row2Y, metaPaint)
+
+        val specs = "${info.eq35mm}MM  ·  f/${"%.1f".format(info.aperture)}  ·  ${info.shutterText}  ·  ISO ${info.isoText}"
+        val dateStr = SimpleDateFormat("yyyy / MM / dd", Locale.US).format(info.captureDate)
+        c.drawText(specs, gateRight, row1Y, rightMeta)
+        c.drawText("EDITION iSHOT  //  $dateStr", gateRight, row2Y, rightMeta)
+        return out
+    }
+
+    /**
+     * Hand-drawn Darkroom Contact Sheet frame with red grease-pencil crop marks & lab codes.
+     */
+    private fun drawContactSheetFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+        val side = (shortEdge * 0.085f).roundToInt()
+        val top = (shortEdge * 0.105f).roundToInt()
+        val bottom = (shortEdge * 0.165f).roundToInt()
+
+        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.parseColor("#111114"))
+        drawFilmGrain(c, out.width, out.height, 0.25f)
+
+        c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
+
+        // Side vertical micro-sprockets
+        val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#24242A") }
+        val hW = side * 0.34f
+        val hH = shortEdge * 0.032f
+        var y = top.toFloat()
+        while (y + hH < top + ph) {
+            c.drawRoundRect(RectF(side * 0.26f, y, side * 0.26f + hW, y + hH), 6f, 6f, holePaint)
+            c.drawRoundRect(RectF(out.width - side * 0.26f - hW, y, out.width - side * 0.26f, y + hH), 6f, 6f, holePaint)
+            y += hH * 1.85f
+        }
+
+        // Hand-drawn red grease-pencil selection corner brackets (iconic darkroom proof mark)
+        val crayonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#D94436")
+            style = Paint.Style.STROKE
+            strokeWidth = (shortEdge * 0.0045f).coerceAtLeast(4f)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val arm = shortEdge * 0.048f
+        val pad = shortEdge * 0.012f
+        val l = side - pad
+        val t = top - pad
+        val r = side + pw + pad
+        val b = top + ph + pad
+        // Top-left & bottom-right bold grease pencil marks
+        c.drawLine(l, t + arm, l, t, crayonPaint)
+        c.drawLine(l, t, l + arm, t, crayonPaint)
+        c.drawLine(r - arm, t, r, t, crayonPaint)
+        c.drawLine(r, t, r, t + arm, crayonPaint)
+        c.drawLine(l, b - arm, l, b, crayonPaint)
+        c.drawLine(l, b, l + arm, b, crayonPaint)
+        c.drawLine(r - arm, b, r, b, crayonPaint)
+        c.drawLine(r, b, r, b - arm, crayonPaint)
+
+        // Top & bottom contact sheet lab stamps
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#A1A1AA")
+            typeface = Typeface.MONOSPACE
+            textSize = top * 0.23f
+            letterSpacing = 0.08f
+        }
+        val redStamp = Paint(labelPaint).apply {
+            color = Color.parseColor("#E05446")
+            textAlign = Paint.Align.RIGHT
+        }
+        c.drawText("CONTACT PROOF  //  ${info.filmLabel.uppercase(Locale.US)}", side.toFloat(), top * 0.62f, labelPaint)
+        c.drawText("SELECT ★ 14A", (side + pw).toFloat(), top * 0.62f, redStamp)
+
+        val botTitle = Paint(labelPaint).apply {
+            color = Color.parseColor("#F4EFE6")
+            textSize = bottom * 0.19f
+        }
+        val botSub = Paint(labelPaint).apply {
+            color = Color.parseColor("#8A8A94")
+            textSize = bottom * 0.145f
+        }
+        val botY1 = top + ph + bottom * 0.44f
+        val botY2 = top + ph + bottom * 0.72f
+        c.drawText("${info.modelName}  ·  ${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}", side.toFloat(), botY1, botTitle)
+        c.drawText("EXP ${info.shutterText}  /  ISO ${info.isoText}  /  ${SimpleDateFormat("yyyy.MM.dd HH:mm", Locale.US).format(info.captureDate)}", side.toFloat(), botY2, botSub)
+        return out
+    }
+
+    /**
+     * Hand-drawn 135 Color Reversal Slide Mount (Kodachrome/Fujichrome cardboard mount).
+     */
+    private fun drawReversalSlideFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+        val side = (shortEdge * 0.10f).roundToInt()
+        val top = (shortEdge * 0.14f).roundToInt()
+        val bottom = (shortEdge * 0.16f).roundToInt()
+
+        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        // Vintage warm archival cardboard tone
+        c.drawColor(Color.parseColor("#EAE4D7"))
+        drawFilmGrain(c, out.width, out.height, 0.18f)
+
+        // Outer subtle double-embossed card border
+        val embossLight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FAF6EE")
+            style = Paint.Style.STROKE
+            strokeWidth = (shortEdge * 0.002f).coerceAtLeast(2f)
+        }
+        val embossDark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#C7BFB0")
+            style = Paint.Style.STROKE
+            strokeWidth = (shortEdge * 0.0025f).coerceAtLeast(2.5f)
+        }
+        val cardInset = shortEdge * 0.018f
+        c.drawRoundRect(
+            RectF(cardInset, cardInset, out.width - cardInset, out.height - cardInset),
+            shortEdge * 0.02f, shortEdge * 0.02f, embossDark
+        )
+
+        // Recessed bevel window for the slide transparency
+        val winRadius = shortEdge * 0.022f
+        val winRect = RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat())
+        val shadowRect = RectF(winRect.left - 4f, winRect.top - 4f, winRect.right + 4f, winRect.bottom + 4f)
+        c.drawRoundRect(shadowRect, winRadius, winRadius, embossDark)
+
+        // Clip photo slightly with rounded slide corners
+        val saveCount = c.save()
+        val clipPath = android.graphics.Path().apply {
+            addRoundRect(winRect, winRadius, winRadius, android.graphics.Path.Direction.CW)
+        }
+        c.clipPath(clipPath)
+        c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
+        c.restoreToCount(saveCount)
+        c.drawRoundRect(winRect, winRadius, winRadius, embossLight)
+
+        // Top classic red/gold reversal slide typography + decorative stripes
+        val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B83A2D")
+            strokeWidth = (shortEdge * 0.004f).coerceAtLeast(3f)
+        }
+        c.drawLine(side.toFloat(), top * 0.34f, (side + pw * 0.24f), top * 0.34f, stripePaint)
+        c.drawLine((side + pw * 0.76f), top * 0.34f, (side + pw).toFloat(), top * 0.34f, stripePaint)
+
+        val topBrand = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B83A2D")
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textSize = top * 0.21f
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.14f
+        }
+        val topSub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#787165")
+            typeface = Typeface.MONOSPACE
+            textSize = top * 0.135f
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.08f
+        }
+        c.drawText("COLOR REVERSAL SLIDE", out.width / 2f, top * 0.42f, topBrand)
+        c.drawText("iSHOT LAB · ${info.filmLabel.uppercase(Locale.US)}", out.width / 2f, top * 0.70f, topSub)
+
+        // Bottom stamped lab date + optical specs
+        val stampPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2E3A59") // classic blue-black rubber stamp ink
+            typeface = Typeface.MONOSPACE
+            textSize = bottom * 0.165f
+            letterSpacing = 0.05f
+        }
+        val stampRight = Paint(stampPaint).apply {
+            color = Color.parseColor("#4A463E")
+            textAlign = Paint.Align.RIGHT
+        }
+        val botY = top + ph + bottom * 0.56f
+        val dateStamp = SimpleDateFormat("MMM dd ''yy", Locale.US).format(info.captureDate).uppercase(Locale.US)
+        c.drawText("${info.modelName.uppercase(Locale.US)}  ·  $dateStamp", side.toFloat(), botY, stampPaint)
+        c.drawText("${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}", (side + pw).toFloat(), botY, stampRight)
+        return out
+    }
+
+    /**
+     * Hand-drawn Optical Depth-of-Field Scale frame inspired by precision Leica/Zeiss lens barrels.
+     */
+    private fun drawOpticalScaleFrame(photo: Bitmap, info: FrameExifInfo): Bitmap {
+        val pw = photo.width
+        val ph = photo.height
+        val shortEdge = minOf(pw, ph)
+        val side = (shortEdge * 0.048f).roundToInt()
+        val top = (shortEdge * 0.048f).roundToInt()
+        val bottom = (shortEdge * 0.195f).roundToInt()
+
+        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.parseColor("#FBF9F5"))
+        c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
+
+        // Draw precision engraved focus / depth-of-field tick ruler directly under the photo
+        val rulerY = top + ph + bottom * 0.30f
+        val rulerLeft = side + pw * 0.10f
+        val rulerRight = side + pw * 0.90f
+        val rulerMid = (rulerLeft + rulerRight) / 2f
+
+        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B5AFA4")
+            strokeWidth = (shortEdge * 0.0014f).coerceAtLeast(1.5f)
+        }
+        val majorTickPaint = Paint(tickPaint).apply {
+            color = Color.parseColor("#2A2A2E")
+            strokeWidth = (shortEdge * 0.002f).coerceAtLeast(2f)
+        }
+        c.drawLine(rulerLeft, rulerY, rulerRight, rulerY, tickPaint)
+
+        val totalTicks = 40
+        for (i in 0..totalTicks) {
+            val tx = rulerLeft + (rulerRight - rulerLeft) * (i.toFloat() / totalTicks)
+            val isCenter = i == totalTicks / 2
+            val isMajor = i % 5 == 0
+            val tickH = when {
+                isCenter -> bottom * 0.14f
+                isMajor -> bottom * 0.095f
+                else -> bottom * 0.052f
+            }
+            val p = when {
+                isCenter -> Paint(majorTickPaint).apply { color = Color.parseColor("#D94436") }
+                isMajor -> majorTickPaint
+                else -> tickPaint
+            }
+            c.drawLine(tx, rulerY - tickH * 0.5f, tx, rulerY + tickH * 0.5f, p)
+        }
+
+        // Center crimson index dot above scale
+        val redDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D94436") }
+        c.drawCircle(rulerMid, rulerY - bottom * 0.13f, bottom * 0.028f, redDot)
+
+        // Engraved aperture / model / specs below the ruler
+        val footerArea = RectF(
+            side.toFloat(),
+            top + ph + bottom * 0.42f,
+            (side + pw).toFloat(),
+            out.height - bottom * 0.06f
+        )
+        drawFooterMeta(
+            canvas = c,
+            area = footerArea,
+            info = info,
+            primaryColor = Color.parseColor("#141417"),
+            secondaryColor = Color.parseColor("#737069"),
+            accentColor = Color.parseColor("#D94436")
+        )
+        return out
+    }
+
+    private fun drawFooterMeta(
+        canvas: Canvas,
+        area: RectF,
+        info: FrameExifInfo,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int
+    ) {
+        val h = area.height()
+        val cy = area.centerY()
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = primaryColor
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textSize = h * 0.23f
+            letterSpacing = 0.04f
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = secondaryColor
+            typeface = Typeface.MONOSPACE
+            textSize = h * 0.165f
+            letterSpacing = 0.03f
+        }
+
+        // Left: Device Market Name + Film stock badge
+        val leftX = area.left
+        canvas.drawText(info.modelName, leftX, cy - h * 0.05f, titlePaint)
+
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
+        val dotR = h * 0.045f
+        val subY = cy + h * 0.21f
+        canvas.drawCircle(leftX + dotR, subY - dotR * 1.1f, dotR, dotPaint)
+        canvas.drawText("iShot · ${info.filmLabel}", leftX + dotR * 3.2f, subY, subPaint)
+
+        // Right: Optical specs + date
+        val specsText = "${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}"
+        val dateText = SimpleDateFormat("yyyy.MM.dd  HH:mm", Locale.US).format(info.captureDate)
+
+        val rightTitlePaint = Paint(titlePaint).apply {
+            textAlign = Paint.Align.RIGHT
+            typeface = Typeface.MONOSPACE
+            textSize = h * 0.185f
+        }
+        val rightSubPaint = Paint(subPaint).apply {
+            textAlign = Paint.Align.RIGHT
+            textSize = h * 0.155f
+        }
+        canvas.drawText(specsText, area.right, cy - h * 0.05f, rightTitlePaint)
+        canvas.drawText(dateText, area.right, subY, rightSubPaint)
+    }
+
+    private fun drawPolaroidFooter(canvas: Canvas, area: RectF, info: FrameExifInfo) {
+        val h = area.height()
+        val cy = area.centerY()
+        val mainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2A2A2E")
+            typeface = Typeface.MONOSPACE
+            textSize = h * 0.125f
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.06f
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#7D7B74")
+            typeface = Typeface.MONOSPACE
+            textSize = h * 0.095f
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.05f
+        }
+        val line1 = "${info.modelName}  ·  ${info.filmLabel}"
+        val line2 = "${info.eq35mm}mm  f/${"%.1f".format(info.aperture)}  ${info.shutterText}  ISO ${info.isoText}  ·  ${
+            SimpleDateFormat("yyyy.MM.dd", Locale.US).format(info.captureDate)
+        }"
+        canvas.drawText(line1, area.centerX(), cy - h * 0.04f, mainPaint)
+        canvas.drawText(line2, area.centerX(), cy + h * 0.15f, subPaint)
+    }
+
+    private fun drawSignature(
+        context: Context,
+        bitmap: Bitmap,
+        config: SignatureConfig,
+        frameStyle: FrameStyle
+    ) {
+        val canvas = Canvas(bitmap)
+        val w = bitmap.width.toFloat()
+        val h = bitmap.height.toFloat()
+        val shortEdge = minOf(w, h)
+
+        val typeface = loadSignatureTypeface(context, config.font)
+        val normX = (config.anchor.baseX + config.offsetX).coerceIn(0.06f, 0.94f)
+        val normY = (config.anchor.baseY + config.offsetY).coerceIn(0.06f, 0.95f)
+        val posX = w * normX
+        val posY = h * normY
+
+        // Sample local background luminance around signature position so ink color always stays legible
+        val isBrightBg = sampleIsBrightBackground(bitmap, posX.roundToInt(), posY.roundToInt(), frameStyle)
+        val inkColor = if (isBrightBg) Color.parseColor("#1A1A1E") else Color.parseColor("#FAF6EE")
+        val shadowColor = if (isBrightBg) Color.argb(30, 0, 0, 0) else Color.argb(115, 0, 0, 0)
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.typeface = typeface
+            textSize = shortEdge * 0.056f * config.scale.coerceIn(0.6f, 1.8f)
+            color = inkColor
+            alpha = (config.alpha.coerceIn(0.3f, 1f) * 255f).roundToInt()
+            textAlign = when (config.anchor) {
+                SignatureAnchor.BOTTOM_LEFT, SignatureAnchor.TOP_LEFT -> Paint.Align.LEFT
+                SignatureAnchor.BOTTOM_RIGHT, SignatureAnchor.TOP_RIGHT -> Paint.Align.RIGHT
+                SignatureAnchor.BOTTOM_CENTER -> Paint.Align.CENTER
+            }
+            setShadowLayer(shortEdge * 0.004f, 0f, shortEdge * 0.002f, shadowColor)
+        }
+
+        // Clamp horizontal draw coordinate so signature never clips off edges
+        val textWidth = textPaint.measureText(config.text)
+        val margin = w * 0.04f
+        val safeX = when (textPaint.textAlign) {
+            Paint.Align.LEFT -> posX.coerceIn(margin, (w - margin - textWidth).coerceAtLeast(margin))
+            Paint.Align.RIGHT -> posX.coerceIn((margin + textWidth).coerceAtMost(w - margin), w - margin)
+            Paint.Align.CENTER -> posX.coerceIn(margin + textWidth / 2f, (w - margin - textWidth / 2f).coerceAtLeast(margin))
+        }
+        val safeY = posY.coerceIn(textPaint.textSize * 1.1f, h - margin * 0.6f)
+        canvas.drawText(config.text, safeX, safeY, textPaint)
+    }
+
+    private fun sampleIsBrightBackground(bitmap: Bitmap, cx: Int, cy: Int, frameStyle: FrameStyle): Boolean {
+        val sx = cx.coerceIn(0, bitmap.width - 1)
+        val sy = cy.coerceIn(0, bitmap.height - 1)
+        var lumSum = 0.0
+        var count = 0
+        for (dx in -20..20 step 10) {
+            for (dy in -20..20 step 10) {
+                val px = (sx + dx).coerceIn(0, bitmap.width - 1)
+                val py = (sy + dy).coerceIn(0, bitmap.height - 1)
+                val c = bitmap.getPixel(px, py)
+                val lum = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+                lumSum += lum
+                count++
+            }
+        }
+        val avgLum = if (count > 0) lumSum / count else if (frameStyle == FrameStyle.GALLERY_WHITE) 240.0 else 40.0
+        return avgLum > 165.0
+    }
+
+    private fun readExifOrientation(jpegBytes: ByteArray): Int {
+        return runCatching {
+            ExifInterface(ByteArrayInputStream(jpegBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    }
+
+    private fun applyOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+}

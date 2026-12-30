@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer metallic camera lens barrel -->
+    <path
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#FF3D3D46"
+        android:fillColor="#FF111115" />
+
+    <!-- Fine silver machined focus ring -->
+    <path
+        android:pathData="M54,29 A25,25 0 1,0 54,79 A25,25 0 1,0 54,29 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#FFD8D2C5"
+        android:fillColor="#FF0A0A0D" />
+
+    <!-- Deep optical glass element with subtle gradient -->
+    <path android:pathData="M54,35 A19,19 0 1,0 54,73 A19,19 0 1,0 54,35 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="48"
+                android:centerY="46"
+                android:gradientRadius="22"
+                android:type="radial">
+                <item android:color="#FF293242" android:offset="0.0" />
+                <item android:color="#FF12151C" android:offset="0.58" />
+                <item android:color="#FF07080B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner aperture ring -->
+    <path
+        android:pathData="M54,43 A11,11 0 1,0 54,65 A11,11 0 1,0 54,43 Z"
+        android:strokeWidth="1.1"
+        android:strokeColor="#FFE69B3A"
+        android:fillColor="#FF07080B" />
+
+    <!-- Optical coating specular highlight arc (top-left) -->
+    <path
+        android:pathData="M42,46 A14,14 0 0,1 57,38"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round"
+        android:strokeColor="#99F4EFE6" />
+
+    <!-- Small secondary glass reflection dot -->
+    <path
+        android:pathData="M61,60 A2.2,2.2 0 1,0 61,64.4 A2.2,2.2 0 1,0 61,60 Z"
+        android:fillColor="#88E69B3A" />
+
+    <!-- Iconic rangefinder crimson-amber shutter dot (top-right) -->
+    <path
+        android:pathData="M78,28 A4.2,4.2 0 1,0 78,36.4 A4.2,4.2 0 1,0 78,28 Z"
+        android:fillColor="#FFD94436" />
+
+    <!-- Subtle highlight on the red dot -->
+    <path
+        android:pathData="M76.8,29.8 A1.1,1.1 0 1,0 76.8,32 A1.1,1.1 0 1,0 76.8,29.8 Z"
+        android:fillColor="#99FFFFFF" />
+</vector>

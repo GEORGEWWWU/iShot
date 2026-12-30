@@ -56,6 +56,10 @@
   - 彻底移除模拟 Gainmap 代码，坚守“绝不算法伪造”原则。
   - 实测确认 Find X9 第三方 Camera2 `JPEG_R` HAL 返回空壳 Gainmap（`rMax = 1.0`），且 `TextureView` 与 `BT2020_HLG` 全 10-bit 会话不兼容；等待用户决策是否采用「硬件双曝光包围（`0 EV + -2.5 EV` `captureBurst`）」真实物理计算 ProXDR Gainmap，或回归纯粹高速 Display P3 SDR 直出。
 
+- [x] **v1.4.0 硬件双曝光真包围 ProXDR 引擎上线**：
+  - `Camera2Controller` 实现硬件 `captureBurst` 双曝光真包围：按一次快门由传感器硬件连续真实拍摄两帧（基准帧 `0 EV` + 锁 ISO 欠曝高光帧 `-2.3 EV`，快门速度 1/5），从两帧各自 `TotalCaptureResult` 精确读取实际硬件曝光时间与 ISO 算出真实物理曝光比 $R_{\text{phys}}$。
+  - `FilmPhotoProcessor` 实现物理双帧 Gainmap 求解器（在 LUT 调色前于线性光空间逐像素计算真实高光比值，自动统计场景真实 99.85% 峰值动态范围，仅做 1px 极微去噪彻底消除柔光光晕；全滤镜、基础相框与 5 款原创自绘相框 100% 兼容且边框锁定 `1.0x` SDR 纸面亮度）。
+
 ## 后续可选演进方向
 - 支持外部 `.cube` 3D LUT 文件导入与管理
 - 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

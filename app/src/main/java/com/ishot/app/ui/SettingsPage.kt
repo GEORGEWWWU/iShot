@@ -336,8 +336,8 @@ fun SettingsPage(
             SectionHeader("画质与机身")
             if (capabilities?.supportsUltraHdr == true) {
                 SettingsToggleCard(
-                    title = "原生 ProXDR (Ultra HDR)",
-                    subtitle = "硬件 JPEG_R 直出；全部胶卷滤镜、自绘相框与基础相框均完整保留 ProXDR",
+                    title = "硬件双曝光 ProXDR (Ultra HDR)",
+                    subtitle = "传感器硬件 0 EV + -2.3 EV 双帧真包围，真实物理高光融合（全滤镜与全相框支持）",
                     checked = settings.proXdrEnabled,
                     onCheckedChange = {
                         onTickHaptic()

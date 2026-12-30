@@ -87,7 +87,9 @@ object FilmPhotoProcessor {
         rawJpegBytes: ByteArray,
         studio: StudioConfig,
         exifInfo: FrameExifInfo,
-        proXdrEnabled: Boolean
+        proXdrEnabled: Boolean,
+        underExposedBytes: ByteArray? = null,
+        physicalExposureRatio: Float = 1.0f
     ): ByteArray {
         val orientation = readExifOrientation(rawJpegBytes)
         val targetCs = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
@@ -100,24 +102,29 @@ object FilmPhotoProcessor {
 
         val workingCs = wideColorSpace(decoded.colorSpace)
 
-        // Extract authentic hardware Ultra HDR / ProXDR Gainmap before recycling decoded bitmap
-        val srcGainmap: Gainmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && decoded.hasGainmap()) {
-            decoded.gainmap
-        } else {
-            null
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && srcGainmap != null) {
-            Log.i(
-                TAG,
-                "Source HDR: cs=${decoded.colorSpace?.name} gm=${srcGainmap.gainmapContents.width}x${srcGainmap.gainmapContents.height} " +
-                    "cfg=${srcGainmap.gainmapContents.config} rMin=${srcGainmap.ratioMin.contentToString()} " +
-                    "rMax=${srcGainmap.ratioMax.contentToString()} gamma=${srcGainmap.gamma.contentToString()}"
-            )
-        }
-
         val upright = applyOrientation(decoded, orientation, workingCs)
         if (upright !== decoded) {
             decoded.recycle()
+        }
+
+        // Compute true physical HDR Gainmap from the hardware dual-exposure pair BEFORE grading
+        // so the Gainmap strictly reflects real sensor photons (never affected by LUT/vignette/grain).
+        var dualGainData: DualGainResult? = null
+        if (proXdrEnabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            underExposedBytes != null &&
+            physicalExposureRatio > 1.35f
+        ) {
+            runCatching {
+                dualGainData = solvePhysicalDualExposureGain(
+                    baseUpright = upright,
+                    underExposedBytes = underExposedBytes,
+                    orientation = orientation,
+                    physicalExposureRatio = physicalExposureRatio
+                )
+            }.onFailure { e ->
+                Log.w(TAG, "Dual-exposure physical gain solve failed: ${e.message}")
+            }
         }
 
         // Step 1: Apply film color matrix, grain, and vignette in full Display P3 wide gamut
@@ -170,36 +177,223 @@ object FilmPhotoProcessor {
             )
         }
 
-        // Step 4: Only attach authentic hardware Gainmap (never fabricate/simulate HDR Gainmap)
-        var composedGainmapBitmap: Bitmap? = null
-        if (proXdrEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            srcGainmap != null && srcGainmap.ratioMax[0] > 1.02f
-        ) {
-            runCatching {
-                val (newGainmap, gmBmp) = buildAlignedGainmap(
-                    srcGainmap = srcGainmap,
-                    orientation = orientation,
+        // Step 4: Mount the real physical dual-exposure Gainmap onto the final framed/graded bitmap
+        var finalGainmapBitmap: Bitmap? = null
+        val solved = dualGainData
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && solved != null) {
+            try {
+                val (gainmap, gmBmp) = mountPhysicalGainmapOnFrame(
+                    solved = solved,
                     finalWidth = finalBitmap.width,
                     finalHeight = finalBitmap.height,
                     photoPlacement = framedResult.photoPlacement
                 )
-                composedGainmapBitmap = gmBmp
-                finalBitmap.gainmap = newGainmap
+                finalGainmapBitmap = gmBmp
+                finalBitmap.gainmap = gainmap
                 Log.i(
                     TAG,
-                    "Encoded authentic HW ProXDR: cs=${finalBitmap.colorSpace?.name} " +
-                        "rMax=${newGainmap.ratioMax[0]} gm=${gmBmp.width}x${gmBmp.height} frame=${studio.frame}"
+                    "Encoded REAL Dual-Exposure ProXDR: cs=${finalBitmap.colorSpace?.name} " +
+                        "physRatio=${"%.2f".format(physicalExposureRatio)}x scenePeak=${"%.2f".format(solved.peakRatio)}x " +
+                        "gm=${gmBmp.width}x${gmBmp.height} frame=${studio.frame}"
                 )
-            }.onFailure { e ->
-                Log.w(TAG, "Failed to compose authentic ProXDR Gainmap: ${e.message}")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to mount dual-exposure Gainmap: ${e.message}")
+            } finally {
+                solved.photoGainBitmap.recycle()
             }
         }
 
         val out = ByteArrayOutputStream()
         finalBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
         finalBitmap.recycle()
-        composedGainmapBitmap?.recycle()
+        finalGainmapBitmap?.recycle()
         return out.toByteArray()
+    }
+
+    private data class DualGainResult(
+        val photoGainBitmap: Bitmap,
+        val peakRatio: Float
+    )
+
+    private val invGamma22Lut: FloatArray by lazy {
+        FloatArray(256) { i -> (i / 255.0).pow(2.2).toFloat() }
+    }
+
+    /**
+     * Solves true physical HDR gain per pixel from two real sensor exposures:
+     *   L_real_hdr = L_under * physicalExposureRatio
+     *   Gain       = (L_real_hdr + eps) / (L_sdr + eps)
+     * Uses crisp 1/4-res sensor sampling with only a tiny 1px de-speckle pass so highlight edges
+     * stay razor-sharp with ZERO artificial bloom/halo.
+     */
+    private fun solvePhysicalDualExposureGain(
+        baseUpright: Bitmap,
+        underExposedBytes: ByteArray,
+        orientation: Int,
+        physicalExposureRatio: Float
+    ): DualGainResult? {
+        val targetW = (baseUpright.width / 4).coerceIn(256, 1024)
+        val targetH = (baseUpright.height / 4).coerceIn(256, 1024)
+
+        // Decode underexposed frame directly at 1/4 resolution for speed & low memory
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = 4 }
+        val underRaw = BitmapFactory.decodeByteArray(underExposedBytes, 0, underExposedBytes.size, decodeOpts)
+            ?: return null
+        val underOriented = applyOrientationRaw(underRaw, orientation)
+        if (underOriented !== underRaw) underRaw.recycle()
+
+        val baseSmall = Bitmap.createScaledBitmap(baseUpright, targetW, targetH, true)
+        val underSmall = if (underOriented.width == targetW && underOriented.height == targetH) {
+            underOriented
+        } else {
+            val scaled = Bitmap.createScaledBitmap(underOriented, targetW, targetH, true)
+            underOriented.recycle()
+            scaled
+        }
+
+        val count = targetW * targetH
+        val basePx = IntArray(count)
+        val underPx = IntArray(count)
+        baseSmall.getPixels(basePx, 0, targetW, 0, 0, targetW, targetH)
+        underSmall.getPixels(underPx, 0, targetW, 0, 0, targetW, targetH)
+        baseSmall.recycle()
+        underSmall.recycle()
+
+        val lut = invGamma22Lut
+        val maxAllowedRatio = physicalExposureRatio.coerceIn(1.5f, 4.8f)
+        val gains = FloatArray(count)
+        val hist = IntArray(256)
+
+        for (i in 0 until count) {
+            val b0 = basePx[i]
+            val u0 = underPx[i]
+
+            val r0 = lut[(b0 ushr 16) and 0xFF]
+            val g0 = lut[(b0 ushr 8) and 0xFF]
+            val bl0 = lut[b0 and 0xFF]
+            val lSdr = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * bl0
+
+            // Shadows & low-mids stay strictly 1.0x (prevents underexposed sensor noise in shadows)
+            if (lSdr < 0.14f) {
+                gains[i] = 1.0f
+                continue
+            }
+
+            val r1 = lut[(u0 ushr 16) and 0xFF]
+            val g1 = lut[(u0 ushr 8) and 0xFF]
+            val bl1 = lut[u0 and 0xFF]
+            val lUnder = 0.2126f * r1 + 0.7152f * g1 + 0.0722f * bl1
+
+            val lRealHdr = lUnder * physicalExposureRatio
+            val rawRatio = ((lRealHdr + 0.015f) / (lSdr + 0.015f)).coerceIn(1.0f, maxAllowedRatio)
+
+            // Smooth confidence ramp between lSdr 0.14..0.38 so midtone transition is seamless
+            val weight = ((lSdr - 0.14f) / 0.24f).coerceIn(0f, 1f)
+            val smoothW = weight * weight * (3f - 2f * weight)
+            val finalRatio = 1.0f + (rawRatio - 1.0f) * smoothW
+
+            gains[i] = finalRatio
+            if (finalRatio > 1.01f) {
+                val bin = (((finalRatio - 1.0f) / (maxAllowedRatio - 1.0f)) * 255f).roundToInt().coerceIn(0, 255)
+                hist[bin]++
+            }
+        }
+
+        // Determine true scene peak ratio (99.85th percentile of boosted pixels)
+        val totalBoosted = hist.sum()
+        if (totalBoosted < (count * 0.0005f).toInt()) {
+            // Flat SDR scene with no real highlights above 1.0x: keep modest natural headroom
+            Log.i(TAG, "Dual-Exposure scene has no clipped highlights; skipping artificial HDR boost")
+            return null
+        }
+
+        var acc = 0
+        val cutoff = (totalBoosted * 0.9985f).roundToInt()
+        var peakBin = 255
+        for (b in 0..255) {
+            acc += hist[b]
+            if (acc >= cutoff) {
+                peakBin = b
+                break
+            }
+        }
+        val scenePeak = (1.0f + (peakBin / 255f) * (maxAllowedRatio - 1.0f)).coerceIn(1.25f, maxAllowedRatio)
+        val logPeak = ln(scenePeak.toDouble()).coerceAtLeast(0.05)
+
+        // Encode log-domain gainmap bytes [0..255]
+        val rawBytes = IntArray(count) { i ->
+            val g = gains[i].coerceIn(1.0f, scenePeak)
+            if (g <= 1.001f) 0 else ((ln(g.toDouble()) / logPeak) * 255.0).roundToInt().coerceIn(0, 255)
+        }
+
+        // Minimal 1px 3x3 smoothing strictly for micro sensor noise (ZERO visible bloom/halo!)
+        val cleanBytes = IntArray(count)
+        for (y in 0 until targetH) {
+            val y0 = (y - 1).coerceAtLeast(0)
+            val y1 = y
+            val y2 = (y + 1).coerceAtMost(targetH - 1)
+            for (x in 0 until targetW) {
+                val x0 = (x - 1).coerceAtLeast(0)
+                val x1 = x
+                val x2 = (x + 1).coerceAtMost(targetW - 1)
+                val sum = rawBytes[y0 * targetW + x1] +
+                    rawBytes[y1 * targetW + x0] + rawBytes[y1 * targetW + x1] * 4 + rawBytes[y1 * targetW + x2] +
+                    rawBytes[y2 * targetW + x1]
+                cleanBytes[y * targetW + x] = (sum / 8).coerceIn(0, 255)
+            }
+        }
+
+        val gmColors = IntArray(count) { idx -> (cleanBytes[idx] and 0xFF) shl 24 }
+        val gmBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ALPHA_8)
+        gmBitmap.setPixels(gmColors, 0, targetW, 0, 0, targetW, targetH)
+        return DualGainResult(gmBitmap, scenePeak)
+    }
+
+    private fun mountPhysicalGainmapOnFrame(
+        solved: DualGainResult,
+        finalWidth: Int,
+        finalHeight: Int,
+        photoPlacement: RectF
+    ): Pair<Gainmap, Bitmap> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            throw UnsupportedOperationException("Gainmap requires API 34+")
+        }
+        val photoGm = solved.photoGainBitmap
+        val photoW = photoPlacement.width().coerceAtLeast(1f)
+        val photoH = photoPlacement.height().coerceAtLeast(1f)
+        val scaleX = photoGm.width.toFloat() / photoW
+        val scaleY = photoGm.height.toFloat() / photoH
+
+        val outGmW = (finalWidth * scaleX).roundToInt().coerceAtLeast(64)
+        val outGmH = (finalHeight * scaleY).roundToInt().coerceAtLeast(64)
+
+        val outGmBitmap = Bitmap.createBitmap(outGmW, outGmH, Bitmap.Config.ALPHA_8)
+        val c = Canvas(outGmBitmap)
+        // Frame borders stay strictly 0 (1.0x SDR paper luminance)
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.SRC)
+
+        val dstRect = RectF(
+            photoPlacement.left * scaleX,
+            photoPlacement.top * scaleY,
+            photoPlacement.right * scaleX,
+            photoPlacement.bottom * scaleY
+        )
+        val copyPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        }
+        c.drawBitmap(photoGm, Rect(0, 0, photoGm.width, photoGm.height), dstRect, copyPaint)
+
+        val peak = solved.peakRatio
+        val gainmap = Gainmap(outGmBitmap).apply {
+            setRatioMin(1.0f, 1.0f, 1.0f)
+            setRatioMax(peak, peak, peak)
+            setGamma(1.0f, 1.0f, 1.0f)
+            setEpsilonSdr(0.0f, 0.0f, 0.0f)
+            setEpsilonHdr(0.0f, 0.0f, 0.0f)
+            minDisplayRatioForHdrTransition = 1.0f
+            displayRatioForFullHdr = peak
+        }
+        return gainmap to outGmBitmap
     }
 
     /**

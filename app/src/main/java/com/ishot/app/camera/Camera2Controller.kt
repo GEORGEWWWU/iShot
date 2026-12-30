@@ -37,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,7 +82,7 @@ class Camera2Controller(private val context: Context) {
     private val _isSleeping = MutableStateFlow(false)
     val isSleeping: StateFlow<Boolean> = _isSleeping.asStateFlow()
 
-    private var pendingImageDeferred: CompletableDeferred<ByteArray>? = null
+    private var pendingImageChannel: Channel<ByteArray>? = null
     private var resetFocusRunnable: Runnable? = null
     private var activeAfRegion: MeteringRectangle? = null
 
@@ -217,20 +218,9 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setProXdrEnabled(enabled: Boolean) {
-        val caps = _capabilities.value ?: return
         if (_settings.value.proXdrEnabled == enabled) return
         _settings.value = _settings.value.copy(proXdrEnabled = enabled)
         settingsStore.saveProXdrEnabled(enabled)
-        if (!caps.supportsUltraHdr) return
-        cameraHandler?.post {
-            val device = cameraDevice ?: return@post
-            try {
-                captureSession?.close()
-            } catch (_: Exception) {
-            }
-            captureSession = null
-            createCaptureSession(device, caps, forceSdrFallback = false)
-        }
     }
 
     fun setExposureMode(mode: ExposureMode) {
@@ -346,78 +336,141 @@ class Camera2Controller(private val context: Context) {
             val caps = _capabilities.value ?: return@post
             val captureSettings = _settings.value
             val captureStudio = _studioConfig.value
+            val live = _telemetry.value
 
             _isCapturing.value = true
             _isDeveloping.value = true
             _statusMessage.value = null
 
-            val imageDeferred = CompletableDeferred<ByteArray>()
-            val resultDeferred = CompletableDeferred<TotalCaptureResult>()
-            pendingImageDeferred = imageDeferred
+            // Determine whether we can execute true hardware dual-exposure bracketing (0 EV + -2.3 EV)
+            val baseIso = if (captureSettings.exposureMode == ExposureMode.MANUAL) {
+                captureSettings.manualIso
+            } else {
+                live.iso
+            }
+            val baseExpNs = if (captureSettings.exposureMode == ExposureMode.MANUAL) {
+                captureSettings.manualExposureNs
+            } else {
+                live.exposureTimeNs
+            }
+            val canDualBracket = captureSettings.proXdrEnabled &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                caps.supportsManualSensor &&
+                baseIso != null &&
+                baseExpNs != null &&
+                baseExpNs >= caps.exposureTimeRangeNs.lower * 3L
+
+            val expectedFrames = if (canDualBracket) 2 else 1
+            val imageChannel = Channel<ByteArray>(capacity = expectedFrames + 2)
+            val resultChannel = Channel<TotalCaptureResult>(capacity = expectedFrames + 2)
+            pendingImageChannel = imageChannel
 
             try {
-                val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    // Do NOT mix 8-bit STANDARD previewSurface into 10-bit HLG10 JPEG_R still capture request,
-                    // otherwise MediaTek HAL downgrades JPEG_R to an empty GainMapMax=0 dummy gainmap!
-                    addTarget(reader.surface)
-                    applyCommonControls(this, caps, captureSettings)
-                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
-                    set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(caps))
-                    if (captureSettings.exposureMode == ExposureMode.AUTO) {
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                val jpegOrientation = computeJpegOrientation(caps)
+                val requests = if (canDualBracket && baseIso != null && baseExpNs != null) {
+                    val clampedIso = baseIso.coerceIn(caps.isoRange.lower, caps.isoRange.upper)
+                    val clampedBaseExp = baseExpNs.coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
+                    // Hardware underexposure frame: ~2.32 stops faster shutter (5.0x less light) at identical ISO
+                    val underExpNs = (clampedBaseExp / 5L).coerceIn(caps.exposureTimeRangeNs.lower, clampedBaseExp)
+
+                    val baseReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        applyCommonControls(this, caps, captureSettings)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedBaseExp)
+                        set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                    }.build()
+
+                    val underReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        applyCommonControls(this, caps, captureSettings)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, underExpNs)
+                        set(CaptureRequest.JPEG_QUALITY, 92.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                    }.build()
+
+                    Log.i(
+                        TAG,
+                        "Hardware Dual-Exposure ProXDR burst: ISO=$clampedIso " +
+                            "base=${ExposureScales.formatShutter(clampedBaseExp)} " +
+                            "under=${ExposureScales.formatShutter(underExpNs)}"
+                    )
+                    listOf(baseReq, underReq)
+                } else {
+                    val singleReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        applyCommonControls(this, caps, captureSettings)
+                        set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                    }.build()
+                    listOf(singleReq)
+                }
+
+                val callback = object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        resultChannel.trySend(result)
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        Log.e(TAG, "Still capture failed: reason=${failure.reason}")
+                        resultChannel.close()
+                        imageChannel.close()
+                        _isCapturing.value = false
+                        _isDeveloping.value = false
+                        _statusMessage.value = "拍照失败 (code ${failure.reason})"
                     }
                 }
 
-                session.capture(
-                    captureBuilder.build(),
-                    object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureCompleted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: TotalCaptureResult
-                        ) {
-                            resultDeferred.complete(result)
-                        }
-
-                        override fun onCaptureFailed(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            failure: CaptureFailure
-                        ) {
-                            Log.e(TAG, "Still capture failed: reason=${failure.reason}")
-                            resultDeferred.cancel()
-                            imageDeferred.cancel()
-                            _isCapturing.value = false
-                            _isDeveloping.value = false
-                            _statusMessage.value = "拍照失败 (code ${failure.reason})"
-                        }
-                    },
-                    cameraHandler
-                )
+                if (requests.size > 1) {
+                    session.captureBurst(requests, callback, cameraHandler)
+                } else {
+                    session.capture(requests.first(), callback, cameraHandler)
+                }
 
                 val timeoutMs = if (captureSettings.exposureMode == ExposureMode.MANUAL) {
-                    (captureSettings.manualExposureNs / 1_000_000L + 6000L).coerceAtLeast(8000L)
+                    (captureSettings.manualExposureNs / 1_000_000L * 2L + 7000L).coerceAtLeast(9000L)
                 } else {
-                    8000L
+                    9000L
                 }
 
                 ioScope.launch {
                     try {
-                        val jpegBytes = withTimeoutOrNull(timeoutMs) { imageDeferred.await() }
-                        val totalResult = withTimeoutOrNull(timeoutMs) { resultDeferred.await() }
+                        val baseBytes = withTimeoutOrNull(timeoutMs) { imageChannel.receiveCatching().getOrNull() }
+                        val baseResult = withTimeoutOrNull(timeoutMs) { resultChannel.receiveCatching().getOrNull() }
 
-                        if (jpegBytes == null) {
+                        var underBytes: ByteArray? = null
+                        var underResult: TotalCaptureResult? = null
+                        if (expectedFrames == 2 && baseBytes != null) {
+                            underBytes = withTimeoutOrNull(timeoutMs) { imageChannel.receiveCatching().getOrNull() }
+                            underResult = withTimeoutOrNull(timeoutMs) { resultChannel.receiveCatching().getOrNull() }
+                        }
+
+                        if (baseBytes == null) {
                             _statusMessage.value = "拍照超时，未获取到图像数据"
                             return@launch
                         }
 
-                        // Shutter hardware capture done; enter film darkroom developing phase
+                        // Hardware burst capture finished; release shutter button and enter darkroom developing
                         _isCapturing.value = false
 
                         val saved = PhotoStorage.saveJpegWithExif(
                             context = context,
-                            jpegBytes = jpegBytes,
-                            captureResult = totalResult,
+                            jpegBytes = baseBytes,
+                            captureResult = baseResult,
+                            underExposedBytes = underBytes,
+                            underExposedResult = underResult,
                             capabilities = caps,
                             settings = captureSettings,
                             studio = captureStudio
@@ -428,13 +481,18 @@ class Camera2Controller(private val context: Context) {
                         Log.e(TAG, "Failed to save photo", e)
                         _statusMessage.value = "保存失败: ${e.message}"
                     } finally {
+                        imageChannel.close()
+                        resultChannel.close()
+                        if (pendingImageChannel === imageChannel) pendingImageChannel = null
                         _isCapturing.value = false
                         _isDeveloping.value = false
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "takePhoto error", e)
-                pendingImageDeferred = null
+                imageChannel.close()
+                resultChannel.close()
+                pendingImageChannel = null
                 _isCapturing.value = false
                 _isDeveloping.value = false
                 _statusMessage.value = "拍照异常: ${e.message}"
@@ -525,35 +583,24 @@ class Camera2Controller(private val context: Context) {
         val pSurface = Surface(surfaceTexture)
         previewSurface = pSurface
 
-        val useProXdr = !forceSdrFallback &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            caps.supportsUltraHdr &&
-            _settings.value.proXdrEnabled &&
-            caps.maxJpegRSize != null
-        sessionUsingProXdr = useProXdr
-
-        val captureSize = if (useProXdr) caps.maxJpegRSize!! else caps.maxJpegSize
-        val captureFormat = if (useProXdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ImageFormat.JPEG_R
-        } else {
-            ImageFormat.JPEG
-        }
+        // Use native full-resolution JPEG (4096x3072) with maxImages=4 for fast hardware dual-exposure burst
+        val captureSize = caps.maxJpegSize
+        sessionUsingProXdr = caps.supportsManualSensor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
 
         imageReader?.close()
         val reader = ImageReader.newInstance(
             captureSize.width,
             captureSize.height,
-            captureFormat,
-            2
+            ImageFormat.JPEG,
+            4
         ).apply {
             setOnImageAvailableListener({ r ->
-                val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
                 try {
                     val buffer = image.planes[0].buffer
                     val bytes = ByteArray(buffer.remaining())
                     buffer.get(bytes)
-                    pendingImageDeferred?.complete(bytes)
-                    pendingImageDeferred = null
+                    pendingImageChannel?.trySend(bytes)
                 } finally {
                     image.close()
                 }
@@ -565,19 +612,13 @@ class Camera2Controller(private val context: Context) {
             override fun onConfigured(session: CameraCaptureSession) {
                 if (cameraDevice == null) return
                 captureSession = session
-                Log.i(TAG, "CaptureSession configured (proXdr=$useProXdr, ${captureSize.width}x${captureSize.height})")
+                Log.i(TAG, "CaptureSession configured (dualBracketProXdr=$sessionUsingProXdr, ${captureSize.width}x${captureSize.height})")
                 updateRepeatingPreview()
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
-                Log.e(TAG, "CaptureSession configure failed (proXdr=$useProXdr)")
-                if (useProXdr) {
-                    Log.w(TAG, "Falling back to standard SDR JPEG session")
-                    _settings.value = _settings.value.copy(proXdrEnabled = false)
-                    createCaptureSession(device, caps, forceSdrFallback = true)
-                } else {
-                    _statusMessage.value = "相机会话配置失败"
-                }
+                Log.e(TAG, "CaptureSession configure failed")
+                _statusMessage.value = "相机会话配置失败"
             }
         }
 
@@ -590,7 +631,7 @@ class Camera2Controller(private val context: Context) {
             }
             val captureConfig = OutputConfiguration(reader.surface).apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    dynamicRangeProfile = if (useProXdr) caps.recommendedHdrProfile else DynamicRangeProfiles.STANDARD
+                    dynamicRangeProfile = DynamicRangeProfiles.STANDARD
                     streamUseCase = CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_STILL_CAPTURE.toLong()
                 }
             }
@@ -603,13 +644,8 @@ class Camera2Controller(private val context: Context) {
             )
             device.createCaptureSession(sessionConfig)
         } catch (e: Exception) {
-            Log.e(TAG, "createCaptureSession failed (proXdr=$useProXdr)", e)
-            if (useProXdr) {
-                _settings.value = _settings.value.copy(proXdrEnabled = false)
-                createCaptureSession(device, caps, forceSdrFallback = true)
-            } else {
-                _statusMessage.value = "创建预览会话失败: ${e.message}"
-            }
+            Log.e(TAG, "createCaptureSession failed", e)
+            _statusMessage.value = "创建预览会话失败: ${e.message}"
         }
     }
 

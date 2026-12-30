@@ -33,6 +33,8 @@ object PhotoStorage {
         context: Context,
         jpegBytes: ByteArray,
         captureResult: TotalCaptureResult?,
+        underExposedBytes: ByteArray? = null,
+        underExposedResult: TotalCaptureResult? = null,
         capabilities: CameraCapabilities,
         settings: CaptureSettings,
         studio: StudioConfig
@@ -58,7 +60,25 @@ object PhotoStorage {
             val eq35mm = lensSpec.eq35mm
             val marketModel = DeviceModelResolver.getMarketModel()
 
-            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio)
+            // Compute exact physical exposure ratio between base frame and hardware underexposed frame
+            val underIso = underExposedResult?.get(CaptureResult.SENSOR_SENSITIVITY)
+            val underExpNs = underExposedResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val physicalExposureRatio = if (
+                underExposedBytes != null &&
+                actualIso != null && actualExposureNs != null &&
+                underIso != null && underExpNs != null &&
+                underIso > 0 && underExpNs > 0L
+            ) {
+                ((actualExposureNs.toDouble() * actualIso.toDouble()) /
+                    (underExpNs.toDouble() * underIso.toDouble())).toFloat()
+            } else if (underExposedBytes != null) {
+                5.0f
+            } else {
+                1.0f
+            }
+
+            val hasDualBracket = settings.proXdrEnabled && underExposedBytes != null && physicalExposureRatio > 1.35f
+            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio) || hasDualBracket
 
             val finalBytes = if (needsProcess) {
                 val frameInfo = FrameExifInfo(
@@ -75,7 +95,9 @@ object PhotoStorage {
                     rawJpegBytes = jpegBytes,
                     studio = studio,
                     exifInfo = frameInfo,
-                    proXdrEnabled = settings.proXdrEnabled
+                    proXdrEnabled = settings.proXdrEnabled,
+                    underExposedBytes = underExposedBytes,
+                    physicalExposureRatio = physicalExposureRatio
                 )
             } else {
                 jpegBytes

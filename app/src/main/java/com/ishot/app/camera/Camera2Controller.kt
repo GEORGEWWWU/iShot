@@ -74,7 +74,6 @@ class Camera2Controller(private val context: Context) {
     private var activeArraySize: Rect? = null
 
     private var currentFacing: LensFacingMode = LensFacingMode.BACK
-    private var deviceOrientationDeg: Int = 0
     private var lastTelemetryUptimeMs: Long = 0L
     private var isOpeningCamera: Boolean = false
     private var openedCameraId: String? = null
@@ -84,6 +83,9 @@ class Camera2Controller(private val context: Context) {
 
     private val _isSleeping = MutableStateFlow(false)
     val isSleeping: StateFlow<Boolean> = _isSleeping.asStateFlow()
+
+    private val _deviceOrientationDeg = MutableStateFlow(0)
+    val deviceOrientationDeg: StateFlow<Int> = _deviceOrientationDeg.asStateFlow()
 
     private var pendingImageChannel: Channel<ByteArray>? = null
     private var resetFocusRunnable: Runnable? = null
@@ -210,7 +212,9 @@ class Camera2Controller(private val context: Context) {
     fun updateDeviceOrientation(orientationDegrees: Int) {
         if (orientationDegrees == -1) return
         val snapped = ((orientationDegrees + 45) / 90 * 90) % 360
-        deviceOrientationDeg = snapped
+        if (_deviceOrientationDeg.value != snapped) {
+            _deviceOrientationDeg.value = snapped
+        }
     }
 
     fun start(surfaceTexture: SurfaceTexture) {
@@ -1033,10 +1037,11 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun computeJpegOrientation(caps: CameraCapabilities): Int {
+        val deg = _deviceOrientationDeg.value
         return if (caps.facing == LensFacingMode.FRONT) {
-            (caps.sensorOrientation - deviceOrientationDeg + 360) % 360
+            (caps.sensorOrientation - deg + 360) % 360
         } else {
-            (caps.sensorOrientation + deviceOrientationDeg) % 360
+            (caps.sensorOrientation + deg) % 360
         }
     }
 

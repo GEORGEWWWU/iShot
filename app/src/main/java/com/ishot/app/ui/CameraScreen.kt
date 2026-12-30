@@ -1,16 +1,12 @@
 package com.ishot.app.ui
 
 import android.content.Intent
-import android.content.res.Configuration
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
-import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.os.Build
-import android.view.Surface
 import android.view.TextureView
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -76,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -84,7 +81,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -135,51 +131,28 @@ private fun formatFocalMm(zoomRatio: Float, baseEq35mm: Int = 24): String {
 }
 
 /**
- * Applies rotation + lossless center-crop transform to TextureView so the camera buffer
- * renders upright and undistorted across BOTH portrait and landscape orientations and ALL aspect ratios.
+ * Applies a lossless center-crop transform matrix to TextureView so the 3:4 camera buffer
+ * fills any AspectRatioMode (1:1, 3:4, 16:9, Full, 2.39:1) without stretching or distortion.
  */
 private fun applyCenterCropTransform(
     textureView: TextureView,
     viewWidth: Int,
     viewHeight: Int,
-    displayRotation: Int,
-    bufferW: Int = 1440,
-    bufferH: Int = 1080
+    bufferPortraitRatio: Float = 3f / 4f
 ) {
     if (viewWidth <= 0 || viewHeight <= 0) return
-    val matrix = Matrix()
-    val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-    val centerX = viewRect.centerX()
-    val centerY = viewRect.centerY()
-
-    if (displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270) {
-        // Landscape: counter-rotate TextureView buffer to align horizontally, then center-crop
-        val bufferRect = RectF(0f, 0f, bufferH.toFloat(), bufferW.toFloat())
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
-        val scale = maxOf(
-            viewHeight.toFloat() / bufferH.toFloat(),
-            viewWidth.toFloat() / bufferW.toFloat()
-        )
-        matrix.postScale(scale, scale, centerX, centerY)
-        matrix.postRotate(90f * (displayRotation - 2), centerX, centerY)
+    val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
+    val scaleX: Float
+    val scaleY: Float
+    if (viewRatio > bufferPortraitRatio) {
+        scaleX = 1f
+        scaleY = viewRatio / bufferPortraitRatio
     } else {
-        // Portrait (or upside-down portrait): center-crop 3:4 buffer to target container
-        val bufferPortraitRatio = bufferH.toFloat() / bufferW.toFloat() // 0.75
-        val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
-        val scaleX: Float
-        val scaleY: Float
-        if (viewRatio > bufferPortraitRatio) {
-            scaleX = 1f
-            scaleY = viewRatio / bufferPortraitRatio
-        } else {
-            scaleX = bufferPortraitRatio / viewRatio
-            scaleY = 1f
-        }
-        matrix.setScale(scaleX, scaleY, centerX, centerY)
-        if (displayRotation == Surface.ROTATION_180) {
-            matrix.postRotate(180f, centerX, centerY)
-        }
+        scaleX = bufferPortraitRatio / viewRatio
+        scaleY = 1f
+    }
+    val matrix = Matrix().apply {
+        setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
     }
     textureView.setTransform(matrix)
 }
@@ -198,6 +171,7 @@ fun CameraScreen(
     val isCapturing by controller.isCapturing.collectAsState()
     val isDeveloping by controller.isDeveloping.collectAsState()
     val isSleeping by controller.isSleeping.collectAsState()
+    val deviceOrientationDeg by controller.deviceOrientationDeg.collectAsState()
     val lastSavedPhoto by controller.lastSavedPhoto.collectAsState()
     val statusMessage by controller.statusMessage.collectAsState()
 
@@ -213,17 +187,17 @@ fun CameraScreen(
     var exposureSubTab by remember { mutableStateOf(ExposureSubTab.ISO) }
     var showSettingsPage by remember { mutableStateOf(false) }
 
-    val config = LocalConfiguration.current
-    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val displayRotation = remember(config.orientation, rootSize) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { context.display?.rotation }.getOrNull() ?: Surface.ROTATION_0
-        } else {
-            @Suppress("DEPRECATION")
-            (context.getSystemService(android.content.Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.rotation
-                ?: Surface.ROTATION_0
-        }
+    // Smooth in-place control rotation when holding phone horizontally (UI layout itself stays rock-solid!)
+    val targetControlRotation = when (deviceOrientationDeg) {
+        270 -> 90f   // Left landscape (top of phone to the left) -> rotate labels +90 deg
+        90 -> -90f   // Right landscape (top of phone to the right) -> rotate labels -90 deg
+        else -> 0f
     }
+    val controlRotation by animateFloatAsState(
+        targetValue = targetControlRotation,
+        animationSpec = tween(260),
+        label = "controlRotation"
+    )
 
     var showZoomRuler by remember { mutableStateOf(false) }
     var lastZoomInteractionMs by remember { mutableLongStateOf(0L) }
@@ -244,8 +218,8 @@ fun CameraScreen(
         9f / 19.8f
     }
 
-    // Transparent overlay chrome when aspect ratio expands into full/16:9 screen space OR in landscape
-    val isTransparentChrome = studio.aspectRatio.isExpanded || isLandscape
+    // Transparent overlay chrome when aspect ratio expands into full/16:9 screen space
+    val isTransparentChrome = studio.aspectRatio.isExpanded
 
     fun cycleAspectRatio() {
         val all = AspectRatioMode.entries
@@ -354,54 +328,32 @@ fun CameraScreen(
             .onSizeChanged { rootSize = it }
     ) {
         // =========================================================================
-        // LAYER 0: Adaptive Multi-Aspect Optical Viewfinder (Portrait & Landscape)
+        // LAYER 0: Adaptive Multi-Aspect Optical Viewfinder (Fixed portrait frame, rock-solid!)
         // =========================================================================
-        val viewfinderContainerMod = if (isLandscape) {
-            when (studio.aspectRatio) {
-                AspectRatioMode.RATIO_FULL -> Modifier.fillMaxSize()
-                AspectRatioMode.RATIO_16_9 -> Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(16f / 9f)
-                    .align(Alignment.Center)
-                AspectRatioMode.RATIO_3_4 -> Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(4f / 3f)
-                    .align(Alignment.Center)
-                AspectRatioMode.RATIO_1_1 -> Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(1f)
-                    .align(Alignment.Center)
-                AspectRatioMode.RATIO_CINEMA -> Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(2.39f)
-                    .align(Alignment.Center)
-            }
-        } else {
-            when (studio.aspectRatio) {
-                AspectRatioMode.RATIO_FULL -> Modifier.fillMaxSize()
-                AspectRatioMode.RATIO_16_9 -> Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(9f / 16f)
-                    .align(Alignment.Center)
-                AspectRatioMode.RATIO_3_4 -> Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(top = 52.dp)
-                    .aspectRatio(3f / 4f)
-                    .align(Alignment.TopCenter)
-                AspectRatioMode.RATIO_1_1 -> Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(top = 74.dp)
-                    .aspectRatio(1f)
-                    .align(Alignment.TopCenter)
-                AspectRatioMode.RATIO_CINEMA -> Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(top = 156.dp)
-                    .aspectRatio(2.39f)
-                    .align(Alignment.TopCenter)
-            }
+        val viewfinderContainerMod = when (studio.aspectRatio) {
+            AspectRatioMode.RATIO_FULL -> Modifier.fillMaxSize()
+            AspectRatioMode.RATIO_16_9 -> Modifier
+                .fillMaxWidth()
+                .aspectRatio(9f / 16f)
+                .align(Alignment.Center)
+            AspectRatioMode.RATIO_3_4 -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 52.dp)
+                .aspectRatio(3f / 4f)
+                .align(Alignment.TopCenter)
+            AspectRatioMode.RATIO_1_1 -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 74.dp)
+                .aspectRatio(1f)
+                .align(Alignment.TopCenter)
+            AspectRatioMode.RATIO_CINEMA -> Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(top = 156.dp)
+                .aspectRatio(2.39f)
+                .align(Alignment.TopCenter)
         }
 
         Box(
@@ -434,7 +386,6 @@ fun CameraScreen(
             val colorMatrix = remember(studio.filter) {
                 FilmColorScience.buildColorMatrix(studio.filter)
             }
-            val latestRotation by rememberUpdatedState(displayRotation)
 
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -446,7 +397,7 @@ fun CameraScreen(
                                 width: Int,
                                 height: Int
                             ) {
-                                applyCenterCropTransform(this@apply, width, height, latestRotation)
+                                applyCenterCropTransform(this@apply, width, height)
                                 activeSurfaceTexture = surface
                             }
 
@@ -455,7 +406,7 @@ fun CameraScreen(
                                 width: Int,
                                 height: Int
                             ) {
-                                applyCenterCropTransform(this@apply, width, height, latestRotation)
+                                applyCenterCropTransform(this@apply, width, height)
                             }
 
                             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
@@ -469,7 +420,7 @@ fun CameraScreen(
                     }
                 },
                 update = { view ->
-                    applyCenterCropTransform(view, view.width, view.height, displayRotation)
+                    applyCenterCropTransform(view, view.width, view.height)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         if (studio.filter.isIdentity) {
                             view.setRenderEffect(null)
@@ -588,13 +539,14 @@ fun CameraScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = if (studio.aspectRatio == AspectRatioMode.RATIO_FULL) 92.dp else 12.dp)
             ) {
-                Surface(
-                    color = iShotColors.ObsidianBlack.copy(alpha = 0.68f),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(0.5.dp, iShotColors.HairlineBorder)
-                ) {
-                    Text(
-                        text = formatFocalMm(settings.zoomRatio, capabilities?.defaultLensSpec?.eq35mm ?: 24),
+                    Surface(
+                        color = iShotColors.ObsidianBlack.copy(alpha = 0.68f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
+                        modifier = Modifier.rotate(controlRotation)
+                    ) {
+                        Text(
+                            text = formatFocalMm(settings.zoomRatio, capabilities?.defaultLensSpec?.eq35mm ?: 24),
                         color = iShotColors.FilmAmber,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
@@ -708,16 +660,18 @@ fun CameraScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    // Single-tap aspect-ratio cycle pill (3:4 -> 1:1 -> 16:9 -> 2.39:1 -> 全屏) — zero wasted space!
+                    // Single-tap aspect-ratio cycle pill (3:4 -> 1:1 -> 16:9 -> 2.39:1 -> 全屏)
                     Surface(
                         color = if (isTransparentChrome) Color.Black.copy(alpha = 0.42f) else iShotColors.ElevatedCard,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
-                        modifier = Modifier.clickable {
-                            touchActivity()
-                            feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                            cycleAspectRatio()
-                        }
+                        modifier = Modifier
+                            .rotate(controlRotation)
+                            .clickable {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                cycleAspectRatio()
+                            }
                     ) {
                         Text(
                             text = studio.aspectRatio.shortLabel,
@@ -733,12 +687,14 @@ fun CameraScreen(
                         color = if (isTransparentChrome) Color.Black.copy(alpha = 0.42f) else iShotColors.ElevatedCard,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
-                        modifier = Modifier.clickable {
-                            touchActivity()
-                            feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                            dockMode = BottomDockMode.SHUTTER
-                            showSettingsPage = true
-                        }
+                        modifier = Modifier
+                            .rotate(controlRotation)
+                            .clickable {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                dockMode = BottomDockMode.SHUTTER
+                                showSettingsPage = true
+                            }
                     ) {
                         Text(
                             text = "设置",
@@ -752,9 +708,7 @@ fun CameraScreen(
         }
 
         // =========================================================================
-        // LAYER 2: Adaptive Control Deck
-        // - Landscape (SHUTTER mode): right-side ergonomic vertical thumb deck!
-        // - Portrait (or expanded Film/Exposure): bottom dock with embedded status strip
+        // LAYER 2: Bottom Control Deck (Rock-solid position; labels/icons rotate smoothly in place!)
         // =========================================================================
         val dockStatusText = when {
             isDeveloping -> "● 暗房冲印中…"
@@ -763,338 +717,138 @@ fun CameraScreen(
             else -> ""
         }
 
-        if (isLandscape && dockMode == BottomDockMode.SHUTTER) {
-            // Landscape ergonomic right-side thumb deck (transparent over full landscape viewfinder)
-            Column(
+        val bottomBgModifier = if (isTransparentChrome) {
+            Modifier.background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.35f to Color.Black.copy(alpha = 0.32f),
+                    1f to Color.Black.copy(alpha = 0.56f)
+                )
+            )
+        } else {
+            Modifier.background(Color.Transparent)
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .then(bottomBgModifier)
+                .navigationBarsPadding()
+        ) {
+            // Embedded top-of-dock status line (zero image occlusion)
+            Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .align(Alignment.CenterEnd)
-                    .background(
-                        Brush.horizontalGradient(
-                            0f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.56f)
-                        )
-                    )
-                    .systemBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .fillMaxWidth()
+                    .height(20.dp)
+                    .padding(horizontal = 18.dp),
+                contentAlignment = Alignment.Center
             ) {
-                // Top: Focal switcher + Exposure trigger
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val presets = capabilities?.zoomPresets.orEmpty()
-                    val baseEq = capabilities?.defaultLensSpec?.eq35mm ?: 24
-                    if (presets.isNotEmpty()) {
-                        val closestIdx = presets.indices.minByOrNull { abs(settings.zoomRatio - presets[it].ratio) } ?: 1
-                        val nextPreset = presets[(closestIdx + 1) % presets.size]
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(0.5.dp, iShotColors.HairlineBorder),
-                            modifier = Modifier.clickable {
+                if (dockStatusText.isNotEmpty()) {
+                    Text(
+                        text = dockStatusText,
+                        color = if (isDeveloping) iShotColors.FilmAmber else iShotColors.SilverCream.copy(alpha = 0.80f),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            AnimatedContent(
+                targetState = dockMode,
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                label = "dockModeMorph"
+            ) { mode ->
+                when (mode) {
+                    BottomDockMode.SHUTTER -> {
+                        ShutterMainDock(
+                            capabilities = capabilities,
+                            settings = settings,
+                            studio = studio,
+                            isTransparent = isTransparentChrome,
+                            controlRotation = controlRotation,
+                            isCapturing = isCapturing,
+                            isDeveloping = isDeveloping,
+                            isSleeping = isSleeping,
+                            lastSavedPhoto = lastSavedPhoto,
+                            shutterPressedAnim = shutterPressedAnim,
+                            showZoomRuler = showZoomRuler,
+                            onToggleZoomRuler = {
+                                touchActivity()
+                                showZoomRuler = !showZoomRuler
+                                lastZoomInteractionMs = System.currentTimeMillis()
+                            },
+                            onZoomRatioChange = { ratio -> applyZoomWithNotchHaptic(ratio) },
+                            onSwitchCamera = {
                                 touchActivity()
                                 feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                applyZoomWithNotchHaptic(nextPreset.ratio)
-                            }
-                        ) {
-                            Text(
-                                text = formatFocalMm(settings.zoomRatio, baseEq),
-                                color = iShotColors.FilmAmber,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (settings.exposureMode == ExposureMode.MANUAL) "M 曝光" else "曝光",
-                        color = if (settings.exposureMode == ExposureMode.MANUAL) iShotColors.FilmAmber else iShotColors.SilverCream,
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .clickable {
+                                controller.switchCamera()
+                            },
+                            onOpenExposure = {
                                 touchActivity()
                                 feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
                                 dockMode = BottomDockMode.EXPOSURE
-                            }
-                            .padding(4.dp)
-                    )
-                }
-
-                // Center: Mechanical shutter button
-                val shutterScale by animateFloatAsState(
-                    targetValue = if (shutterPressedAnim) 0.91f else 1.0f,
-                    animationSpec = tween(85),
-                    label = "landShutterScale"
-                )
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(72.dp)
-                        .scale(shutterScale)
-                        .clip(CircleShape)
-                        .border(2.5.dp, iShotColors.SilverCream, CircleShape)
-                        .padding(6.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isCapturing || isSleeping) iShotColors.SilverCream.copy(alpha = 0.45f)
-                            else iShotColors.SilverCream
-                        )
-                        .clickable(enabled = !isCapturing) {
-                            touchActivity()
-                            if (isSleeping) return@clickable
-                            shutterPressedAnim = true
-                            feedbackEngine.playShutter(
-                                style = studio.shutterSound,
-                                hapticsEnabled = studio.hapticsEnabled,
-                                includeFilmWind = studio.filmWindSoundEnabled
-                            )
-                            controller.takePhoto(screenPortraitAspect)
-                        }
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (settings.exposureMode == ExposureMode.MANUAL) iShotColors.ShutterCrimson
-                                else iShotColors.ObsidianBlack.copy(alpha = 0.16f)
-                            )
-                    )
-                }
-
-                // Bottom: Film look trigger + Gallery thumbnail
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.42f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (studio.frame != FrameStyle.NONE) iShotColors.FilmAmber else iShotColors.HairlineBorder
-                        ),
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clickable {
+                            },
+                            onOpenFilmLook = {
                                 touchActivity()
                                 feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
                                 dockMode = BottomDockMode.FILM_LOOK
-                            }
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Text("胶卷", color = iShotColors.SilverCream, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            Text(studio.filter.preset.shortName, color = iShotColors.FilmAmber, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
-                        }
-                    }
-
-                    val latest = lastSavedPhoto
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = 0.42f))
-                            .border(0.8.dp, iShotColors.HairlineBorder, RoundedCornerShape(8.dp))
-                            .clickable(enabled = latest != null) {
-                                latest?.uri?.let { uri ->
-                                    touchActivity()
-                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(uri, "image/jpeg")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    runCatching { context.startActivity(intent) }
+                            },
+                            onShutterClick = {
+                                touchActivity()
+                                if (isSleeping) return@ShutterMainDock
+                                shutterPressedAnim = true
+                                feedbackEngine.playShutter(
+                                    style = studio.shutterSound,
+                                    hapticsEnabled = studio.hapticsEnabled,
+                                    includeFilmWind = studio.filmWindSoundEnabled
+                                )
+                                controller.takePhoto(screenPortraitAspect)
+                            },
+                            onOpenGallery = { uri ->
+                                touchActivity()
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "image/jpeg")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
+                                runCatching { context.startActivity(intent) }
                             }
-                    ) {
-                        val bmp = latest?.thumbnail
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "最近成片",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Text(if (isDeveloping) "···" else "相册", color = iShotColors.SilverCream, fontSize = 9.sp)
-                        }
-                    }
-                }
-            }
-
-            if (dockStatusText.isNotEmpty()) {
-                Text(
-                    text = dockStatusText,
-                    color = if (isDeveloping) iShotColors.FilmAmber else iShotColors.SilverCream.copy(alpha = 0.85f),
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 8.dp, start = 24.dp, end = 96.dp)
-                )
-            }
-        } else {
-            val bottomBgModifier = if (isTransparentChrome) {
-                Modifier.background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        0.35f to Color.Black.copy(alpha = 0.32f),
-                        1f to Color.Black.copy(alpha = 0.56f)
-                    )
-                )
-            } else {
-                Modifier.background(Color.Transparent)
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .then(bottomBgModifier)
-                    .navigationBarsPadding()
-            ) {
-                // Embedded top-of-dock status line (replaces floating viewfinder pill — zero image occlusion!)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(20.dp)
-                        .padding(horizontal = 18.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (dockStatusText.isNotEmpty()) {
-                        Text(
-                            text = dockStatusText,
-                            color = if (isDeveloping) iShotColors.FilmAmber else iShotColors.SilverCream.copy(alpha = 0.80f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center
                         )
                     }
-                }
 
-                AnimatedContent(
-                    targetState = dockMode,
-                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                    label = "dockModeMorph"
-                ) { mode ->
-                    when (mode) {
-                        BottomDockMode.SHUTTER -> {
-                            ShutterMainDock(
-                                capabilities = capabilities,
+                    BottomDockMode.EXPOSURE -> {
+                        capabilities?.let { caps ->
+                            InlineExposureDock(
+                                caps = caps,
                                 settings = settings,
-                                studio = studio,
+                                subTab = exposureSubTab,
                                 isTransparent = isTransparentChrome,
-                                isCapturing = isCapturing,
-                                isDeveloping = isDeveloping,
-                                isSleeping = isSleeping,
-                                lastSavedPhoto = lastSavedPhoto,
-                                shutterPressedAnim = shutterPressedAnim,
-                                showZoomRuler = showZoomRuler,
-                                onToggleZoomRuler = {
-                                    touchActivity()
-                                    showZoomRuler = !showZoomRuler
-                                    lastZoomInteractionMs = System.currentTimeMillis()
-                                },
-                                onZoomRatioChange = { ratio -> applyZoomWithNotchHaptic(ratio) },
-                                onSwitchCamera = {
+                                onSubTabChange = {
                                     touchActivity()
                                     feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    controller.switchCamera()
+                                    exposureSubTab = it
                                 },
-                                onOpenExposure = {
+                                onModeChange = {
                                     touchActivity()
                                     feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    dockMode = BottomDockMode.EXPOSURE
+                                    controller.setExposureMode(it)
                                 },
-                                onOpenFilmLook = {
+                                onEvChange = {
+                                    touchActivity()
+                                    controller.setEvSteps(it)
+                                },
+                                onIsoSelect = {
                                     touchActivity()
                                     feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                    dockMode = BottomDockMode.FILM_LOOK
+                                    controller.setManualIso(it)
                                 },
-                                onShutterClick = {
-                                    touchActivity()
-                                    if (isSleeping) return@ShutterMainDock
-                                    shutterPressedAnim = true
-                                    feedbackEngine.playShutter(
-                                        style = studio.shutterSound,
-                                        hapticsEnabled = studio.hapticsEnabled,
-                                        includeFilmWind = studio.filmWindSoundEnabled
-                                    )
-                                    controller.takePhoto(screenPortraitAspect)
-                                },
-                                onOpenGallery = { uri ->
-                                    touchActivity()
-                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(uri, "image/jpeg")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    runCatching { context.startActivity(intent) }
-                                }
-                            )
-                        }
-
-                        BottomDockMode.EXPOSURE -> {
-                            capabilities?.let { caps ->
-                                InlineExposureDock(
-                                    caps = caps,
-                                    settings = settings,
-                                    subTab = exposureSubTab,
-                                    isTransparent = isTransparentChrome,
-                                    onSubTabChange = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        exposureSubTab = it
-                                    },
-                                    onModeChange = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setExposureMode(it)
-                                    },
-                                    onEvChange = {
-                                        touchActivity()
-                                        controller.setEvSteps(it)
-                                    },
-                                    onIsoSelect = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setManualIso(it)
-                                    },
-                                    onShutterSelect = {
-                                        touchActivity()
-                                        feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
-                                        controller.setManualExposureNs(it)
-                                    },
-                                    onDone = {
-                                        touchActivity()
-                                        dockMode = BottomDockMode.SHUTTER
-                                    }
-                                )
-                            }
-                        }
-
-                        BottomDockMode.FILM_LOOK -> {
-                            InlineFilmLookDock(
-                                studio = studio,
-                                isTransparent = isTransparentChrome,
-                                onUpdateStudio = {
-                                    touchActivity()
-                                    controller.updateStudioConfig(it)
-                                },
-                                onTickHaptic = {
+                                onShutterSelect = {
                                     touchActivity()
                                     feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                                    controller.setManualExposureNs(it)
                                 },
                                 onDone = {
                                     touchActivity()
@@ -1102,6 +856,25 @@ fun CameraScreen(
                                 }
                             )
                         }
+                    }
+
+                    BottomDockMode.FILM_LOOK -> {
+                        InlineFilmLookDock(
+                            studio = studio,
+                            isTransparent = isTransparentChrome,
+                            onUpdateStudio = {
+                                touchActivity()
+                                controller.updateStudioConfig(it)
+                            },
+                            onTickHaptic = {
+                                touchActivity()
+                                feedbackEngine.triggerTickHaptic(studio.hapticsEnabled)
+                            },
+                            onDone = {
+                                touchActivity()
+                                dockMode = BottomDockMode.SHUTTER
+                            }
+                        )
                     }
                 }
             }
@@ -1182,6 +955,7 @@ private fun ShutterMainDock(
     settings: CaptureSettings,
     studio: com.ishot.app.render.StudioConfig,
     isTransparent: Boolean,
+    controlRotation: Float,
     isCapturing: Boolean,
     isDeveloping: Boolean,
     isSleeping: Boolean,
@@ -1229,6 +1003,7 @@ private fun ShutterMainDock(
                     color = labelIdleColor,
                     fontSize = 12.sp,
                     modifier = Modifier
+                        .rotate(controlRotation)
                         .clickable(enabled = !isCapturing) { onSwitchCamera() }
                         .padding(horizontal = 6.dp, vertical = 6.dp)
                 )
@@ -1285,7 +1060,9 @@ private fun ShutterMainDock(
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                                        modifier = Modifier
+                                            .rotate(controlRotation)
+                                            .padding(horizontal = 11.dp, vertical = 5.dp)
                                     )
                                 }
                             }
@@ -1305,6 +1082,7 @@ private fun ShutterMainDock(
                     color = if (settings.exposureMode == ExposureMode.MANUAL) iShotColors.FilmAmber else labelIdleColor,
                     fontSize = 12.sp,
                     modifier = Modifier
+                        .rotate(controlRotation)
                         .clickable { onOpenExposure() }
                         .padding(horizontal = 6.dp, vertical = 6.dp)
                 )
@@ -1339,6 +1117,7 @@ private fun ShutterMainDock(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(50.dp)
+                    .rotate(controlRotation)
                     .clip(RoundedCornerShape(10.dp))
                     .background(pillBg)
                     .border(
@@ -1410,6 +1189,7 @@ private fun ShutterMainDock(
                 ),
                 modifier = Modifier
                     .size(50.dp)
+                    .rotate(controlRotation)
                     .clickable { onOpenFilmLook() }
             ) {
                 Column(

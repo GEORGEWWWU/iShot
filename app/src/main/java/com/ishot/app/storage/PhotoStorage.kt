@@ -58,7 +58,7 @@ object PhotoStorage {
             val eq35mm = lensSpec.eq35mm
             val marketModel = DeviceModelResolver.getMarketModel()
 
-            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio) || settings.proXdrEnabled
+            val needsProcess = FilmPhotoProcessor.needsPixelProcessing(studio)
 
             val finalBytes = if (needsProcess) {
                 val frameInfo = FrameExifInfo(

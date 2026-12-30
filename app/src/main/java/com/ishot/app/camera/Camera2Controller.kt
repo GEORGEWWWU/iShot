@@ -601,18 +601,6 @@ class Camera2Controller(private val context: Context) {
                 { command -> cameraHandler?.post(command) },
                 stateCallback
             )
-            // Request wide color gamut (Display P3) on API 34+ when supported by hardware
-            if (useProXdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                runCatching {
-                    val c = cameraManager.getCameraCharacteristics(device.id)
-                    val csProfiles = c.get(CameraCharacteristics.REQUEST_AVAILABLE_COLOR_SPACE_PROFILES)
-                    val p3Formats = csProfiles?.getSupportedImageFormatsForColorSpace(ColorSpace.Named.DISPLAY_P3)
-                    if (p3Formats != null && ImageFormat.JPEG_R in p3Formats) {
-                        sessionConfig.setColorSpace(ColorSpace.Named.DISPLAY_P3)
-                        Log.i(TAG, "Enabled Camera2 session ColorSpace.Named.DISPLAY_P3")
-                    }
-                }
-            }
             device.createCaptureSession(sessionConfig)
         } catch (e: Exception) {
             Log.e(TAG, "createCaptureSession failed (proXdr=$useProXdr)", e)

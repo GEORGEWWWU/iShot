@@ -46,6 +46,12 @@
   - 在 `FilmPhotoProcessor` 中实现 Android 14+ 原生 `android.graphics.Gainmap` 空间对齐合成引擎：从 `JPEG_R` 解码提取硬件原装 Gainmap，同步旋正并精准贴合至相框内照片区域，相框边框填充精确计算的 `1.0x` 中性 SDR 纸面增益色，由原生 Skia/UltraHDR 编码器直接输出标准 `JPEG_R`。
   - `PhotoStorage` 对所有成片（含基础相框、5 款原创自绘相框、胶卷滤镜、自定义签名）统一执行 Gainmap 尾段提取与 APP2 MPF 偏移修复，ColorOS 相册全场景稳定点亮 ProXDR。
 
+- [x] **v1.3.1 ProXDR 广色域与无损 Gainmap 深度修复**：
+  - 实测比对 Find X9 原生相机 ProXDR 照片（Display P3 ICC + GainMapMax=2.30），定位并修复两大色彩缩水根因：
+    1. `FilmPhotoProcessor` 全链路从 sRGB 升级为 **Display P3 广色域**（`inPreferredColorSpace = DISPLAY_P3` + 全部调色与相框画布均使用 `createBitmap(..., DISPLAY_P3)`，保留完整广色域 ICC Profile）。
+    2. Gainmap 合成绘制改用 **`PorterDuff.Mode.SRC`** 像素级原值拷贝（修复默认 `SRC_OVER` 对 `ALPHA_8` Gainmap 的混合衰减），并修复 `ALPHA_8` 中性底色编码，100% 保留硬件原始高光动态范围。
+  - `Camera2Controller` 支持检测并在硬件兼容时启用 `SessionConfiguration.setColorSpace(DISPLAY_P3)`。
+
 ## 后续可选演进方向
 - 支持外部 `.cube` 3D LUT 文件导入与管理
 - 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

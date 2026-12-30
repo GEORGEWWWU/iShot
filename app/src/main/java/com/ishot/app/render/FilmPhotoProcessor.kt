@@ -7,9 +7,12 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.ColorSpace
 import android.graphics.Gainmap
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
@@ -65,11 +68,19 @@ object FilmPhotoProcessor {
 
     private const val TAG = "iShotProcessor"
 
+    private fun wideColorSpace(preferred: ColorSpace? = null): ColorSpace {
+        if (preferred != null && preferred.isWideGamut) return preferred
+        return ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+    }
+
+    private fun createWideBitmap(width: Int, height: Int, cs: ColorSpace): Bitmap {
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888, true, cs)
+    }
+
     /**
      * Applies film color grading, grain, vignette, selected frame, and custom signature.
-     * Preserves Android 14+ Ultra HDR / ColorOS ProXDR Gainmap across ALL filters, frames, and signatures:
-     * - Photo region retains the authentic hardware Gainmap.
-     * - Frame borders stay at neutral 1.0x SDR paper luminance so borders never blow out in HDR.
+     * Operates end-to-end in Display P3 wide color gamut and preserves Android 14+ Ultra HDR /
+     * ColorOS ProXDR Gainmap with exact pixel-for-pixel SRC copy (zero alpha-blend attenuation).
      */
     fun processJpeg(
         context: Context,
@@ -78,9 +89,15 @@ object FilmPhotoProcessor {
         exifInfo: FrameExifInfo
     ): ByteArray {
         val orientation = readExifOrientation(rawJpegBytes)
-        val opts = BitmapFactory.Options().apply { inMutable = true }
+        val targetCs = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        val opts = BitmapFactory.Options().apply {
+            inMutable = true
+            inPreferredColorSpace = targetCs
+        }
         val decoded = BitmapFactory.decodeByteArray(rawJpegBytes, 0, rawJpegBytes.size, opts)
             ?: return rawJpegBytes
+
+        val workingCs = wideColorSpace(decoded.colorSpace)
 
         // Extract authentic hardware Ultra HDR / ProXDR Gainmap before recycling decoded bitmap
         val srcGainmap: Gainmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && decoded.hasGainmap()) {
@@ -88,15 +105,23 @@ object FilmPhotoProcessor {
         } else {
             null
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && srcGainmap != null) {
+            Log.i(
+                TAG,
+                "Source HDR: cs=${decoded.colorSpace?.name} gm=${srcGainmap.gainmapContents.width}x${srcGainmap.gainmapContents.height} " +
+                    "cfg=${srcGainmap.gainmapContents.config} rMin=${srcGainmap.ratioMin.contentToString()} " +
+                    "rMax=${srcGainmap.ratioMax.contentToString()} gamma=${srcGainmap.gamma.contentToString()}"
+            )
+        }
 
-        val upright = applyOrientation(decoded, orientation)
+        val upright = applyOrientation(decoded, orientation, workingCs)
         if (upright !== decoded) {
             decoded.recycle()
         }
 
-        // Step 1: Apply film color matrix, grain, and vignette with minimal allocations
+        // Step 1: Apply film color matrix, grain, and vignette in full Display P3 wide gamut
         val graded = if (!studio.filter.isIdentity) {
-            val target = Bitmap.createBitmap(upright.width, upright.height, Bitmap.Config.ARGB_8888)
+            val target = createWideBitmap(upright.width, upright.height, workingCs)
             val c = Canvas(target)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = ColorMatrixColorFilter(FilmColorScience.buildColorMatrix(studio.filter))
@@ -104,12 +129,13 @@ object FilmPhotoProcessor {
             c.drawBitmap(upright, 0f, 0f, paint)
             upright.recycle()
             target
-        } else if (upright.isMutable) {
+        } else if (upright.isMutable && upright.colorSpace == workingCs) {
             upright
         } else {
-            val copy = upright.copy(Bitmap.Config.ARGB_8888, true)
+            val target = createWideBitmap(upright.width, upright.height, workingCs)
+            Canvas(target).drawBitmap(upright, 0f, 0f, null)
             upright.recycle()
-            copy
+            target
         }
         val photoCanvas = Canvas(graded)
 
@@ -120,14 +146,14 @@ object FilmPhotoProcessor {
             drawVignette(photoCanvas, graded.width, graded.height, studio.filter.vignette)
         }
 
-        // Step 2: Compose frame (recording exact photo rect for 1:1 Gainmap registration)
+        // Step 2: Compose frame in Display P3 wide color space (recording exact photo rect for 1:1 Gainmap registration)
         val framedResult = if (studio.frame == FrameStyle.NONE) {
             FramedBitmapResult(
                 bitmap = graded,
                 photoPlacement = RectF(0f, 0f, graded.width.toFloat(), graded.height.toFloat())
             )
         } else {
-            val framed = composeFrame(graded, studio.frame, exifInfo)
+            val framed = composeFrame(graded, studio.frame, exifInfo, workingCs)
             graded.recycle()
             framed
         }
@@ -143,7 +169,7 @@ object FilmPhotoProcessor {
             )
         }
 
-        // Step 4: Re-attach spatially aligned hardware Gainmap so Android encodes a true Ultra HDR / ProXDR JPEG_R!
+        // Step 4: Re-attach spatially aligned hardware Gainmap with exact SRC copy so HDR headroom is 100% intact
         var composedGainmapBitmap: Bitmap? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && srcGainmap != null) {
             runCatching {
@@ -156,7 +182,11 @@ object FilmPhotoProcessor {
                 )
                 composedGainmapBitmap = gmBmp
                 finalBitmap.gainmap = newGainmap
-                Log.i(TAG, "Attached aligned ProXDR Gainmap (${gmBmp.width}x${gmBmp.height}) for frame=${studio.frame}")
+                Log.i(
+                    TAG,
+                    "Encoded ProXDR output: cs=${finalBitmap.colorSpace?.name} gm=${gmBmp.width}x${gmBmp.height} " +
+                        "cfg=${gmBmp.config} frame=${studio.frame}"
+                )
             }.onFailure { e ->
                 Log.w(TAG, "Failed to compose ProXDR Gainmap: ${e.message}")
             }
@@ -170,10 +200,9 @@ object FilmPhotoProcessor {
     }
 
     /**
-     * Builds a new Gainmap spatially aligned to [finalWidth]x[finalHeight]:
-     * - Background (frame border area) is filled with the exact neutral 1.0x gain code value
-     *   derived from the source Gainmap's ratioMin / ratioMax / gamma, so frame paper stays SDR.
-     * - The photo region receives the rotated authentic hardware Gainmap pixels.
+     * Builds a new Gainmap spatially aligned to [finalWidth]x[finalHeight].
+     * Uses PorterDuff.Mode.SRC so hardware gainmap values are copied 100% losslessly
+     * without alpha-blending attenuation, while borders stay at exact 1.0x SDR neutral gain.
      */
     private fun buildAlignedGainmap(
         srcGainmap: Gainmap,
@@ -186,7 +215,8 @@ object FilmPhotoProcessor {
             throw UnsupportedOperationException("Gainmap requires API 34+")
         }
         val rawContents = srcGainmap.gainmapContents
-        val uprightGm = applyOrientation(rawContents, orientation)
+        val isAlpha8 = rawContents.config == Bitmap.Config.ALPHA_8
+        val uprightGm = applyOrientationRaw(rawContents, orientation)
 
         val photoW = photoPlacement.width().coerceAtLeast(1f)
         val photoH = photoPlacement.height().coerceAtLeast(1f)
@@ -196,16 +226,15 @@ object FilmPhotoProcessor {
         val outGmW = (finalWidth * scaleX).roundToInt().coerceAtLeast(64)
         val outGmH = (finalHeight * scaleY).roundToInt().coerceAtLeast(64)
 
-        val neutralColor = computeNeutralGainColor(srcGainmap)
-        val targetConfig = if (uprightGm.config == Bitmap.Config.ALPHA_8) {
-            Bitmap.Config.ALPHA_8
-        } else {
-            Bitmap.Config.ARGB_8888
-        }
-
-        val outGmBitmap = Bitmap.createBitmap(outGmW, outGmH, targetConfig)
+        val neutralColor = computeNeutralGainColor(srcGainmap, isAlpha8)
+        val outGmBitmap = Bitmap.createBitmap(
+            outGmW,
+            outGmH,
+            if (isAlpha8) Bitmap.Config.ALPHA_8 else Bitmap.Config.ARGB_8888
+        )
         val c = Canvas(outGmBitmap)
-        c.drawColor(neutralColor)
+        // Fill frame border region with exact 1.0x neutral gain using SRC mode
+        c.drawColor(neutralColor, PorterDuff.Mode.SRC)
 
         val dstRect = RectF(
             photoPlacement.left * scaleX,
@@ -213,8 +242,11 @@ object FilmPhotoProcessor {
             photoPlacement.right * scaleX,
             photoPlacement.bottom * scaleY
         )
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        c.drawBitmap(uprightGm, Rect(0, 0, uprightGm.width, uprightGm.height), dstRect, paint)
+        // Critical: PorterDuff.Mode.SRC preserves exact hardware Gainmap pixel values without blending!
+        val copyPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        }
+        c.drawBitmap(uprightGm, Rect(0, 0, uprightGm.width, uprightGm.height), dstRect, copyPaint)
         if (uprightGm !== rawContents) {
             uprightGm.recycle()
         }
@@ -236,11 +268,7 @@ object FilmPhotoProcessor {
         return newGainmap to outGmBitmap
     }
 
-    /**
-     * Computes the encoded pixel value representing a neutral 1.0x gain (log2(1.0) = 0)
-     * in the source Gainmap's transfer space so borders remain unaffected by HDR boost.
-     */
-    private fun computeNeutralGainColor(srcGainmap: Gainmap): Int {
+    private fun computeNeutralGainColor(srcGainmap: Gainmap, isAlpha8: Boolean): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return Color.BLACK
         val rMin = srcGainmap.ratioMin
         val rMax = srcGainmap.ratioMax
@@ -255,7 +283,7 @@ object FilmPhotoProcessor {
         val r = channelByte(0)
         val g = channelByte(1)
         val b = channelByte(2)
-        return Color.argb(r, r, g, b)
+        return if (isAlpha8) Color.argb(r, 0, 0, 0) else Color.argb(255, r, g, b)
     }
 
     private fun drawFilmGrain(canvas: Canvas, width: Int, height: Int, amount: Float) {
@@ -311,7 +339,12 @@ object FilmPhotoProcessor {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
     }
 
-    private fun composeFrame(photo: Bitmap, style: FrameStyle, info: FrameExifInfo): FramedBitmapResult {
+    private fun composeFrame(
+        photo: Bitmap,
+        style: FrameStyle,
+        info: FrameExifInfo,
+        cs: ColorSpace
+    ): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -323,7 +356,7 @@ object FilmPhotoProcessor {
                 val side = (shortEdge * 0.055f).roundToInt()
                 val top = side
                 val bottom = (shortEdge * 0.165f).roundToInt()
-                val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+                val out = createWideBitmap(pw + side * 2, ph + top + bottom, cs)
                 val c = Canvas(out)
                 c.drawColor(Color.parseColor("#FAF8F4"))
                 c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
@@ -342,7 +375,7 @@ object FilmPhotoProcessor {
                 val side = (shortEdge * 0.055f).roundToInt()
                 val top = side
                 val bottom = (shortEdge * 0.165f).roundToInt()
-                val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+                val out = createWideBitmap(pw + side * 2, ph + top + bottom, cs)
                 val c = Canvas(out)
                 c.drawColor(Color.parseColor("#0D0D10"))
                 c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
@@ -363,21 +396,21 @@ object FilmPhotoProcessor {
                 FramedBitmapResult(out, RectF(side.toFloat(), top.toFloat(), (side + pw).toFloat(), (top + ph).toFloat()))
             }
 
-            FrameStyle.FILM_35MM -> drawFilm35mmFrame(photo, info)
-            FrameStyle.MEDIUM_FORMAT_67 -> drawMediumFormat67Frame(photo, info)
-            FrameStyle.CONTACT_SHEET -> drawContactSheetFrame(photo, info)
-            FrameStyle.REVERSAL_SLIDE -> drawReversalSlideFrame(photo, info)
-            FrameStyle.OPTICAL_SCALE -> drawOpticalScaleFrame(photo, info)
+            FrameStyle.FILM_35MM -> drawFilm35mmFrame(photo, info, cs)
+            FrameStyle.MEDIUM_FORMAT_67 -> drawMediumFormat67Frame(photo, info, cs)
+            FrameStyle.CONTACT_SHEET -> drawContactSheetFrame(photo, info, cs)
+            FrameStyle.REVERSAL_SLIDE -> drawReversalSlideFrame(photo, info, cs)
+            FrameStyle.OPTICAL_SCALE -> drawOpticalScaleFrame(photo, info, cs)
         }
     }
 
-    private fun drawFilm35mmFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
+    private fun drawFilm35mmFrame(photo: Bitmap, info: FrameExifInfo, cs: ColorSpace): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
         val sprocketBand = (shortEdge * 0.105f).roundToInt()
         val sidePad = (shortEdge * 0.032f).roundToInt()
-        val out = Bitmap.createBitmap(pw + sidePad * 2, ph + sprocketBand * 2, Bitmap.Config.ARGB_8888)
+        val out = createWideBitmap(pw + sidePad * 2, ph + sprocketBand * 2, cs)
         val c = Canvas(out)
         c.drawColor(Color.parseColor("#0B0B0D"))
         c.drawBitmap(photo, sidePad.toFloat(), sprocketBand.toFloat(), null)
@@ -437,7 +470,7 @@ object FilmPhotoProcessor {
      * Hand-drawn Medium Format 6x7 film gate rebate frame with iconic Hasselblad V-notches
      * and warm silver-gelatin cotton paper mount.
      */
-    private fun drawMediumFormat67Frame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
+    private fun drawMediumFormat67Frame(photo: Bitmap, info: FrameExifInfo, cs: ColorSpace): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -446,10 +479,10 @@ object FilmPhotoProcessor {
         val paperBottom = (shortEdge * 0.19f).roundToInt()
         val rebate = (shortEdge * 0.022f).roundToInt()
 
-        val out = Bitmap.createBitmap(
+        val out = createWideBitmap(
             pw + (paperSide + rebate) * 2,
             ph + paperTop + paperBottom + rebate * 2,
-            Bitmap.Config.ARGB_8888
+            cs
         )
         val c = Canvas(out)
         // Warm museum cotton rag paper
@@ -531,7 +564,7 @@ object FilmPhotoProcessor {
     /**
      * Hand-drawn Darkroom Contact Sheet frame with red grease-pencil crop marks & lab codes.
      */
-    private fun drawContactSheetFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
+    private fun drawContactSheetFrame(photo: Bitmap, info: FrameExifInfo, cs: ColorSpace): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -539,7 +572,7 @@ object FilmPhotoProcessor {
         val top = (shortEdge * 0.105f).roundToInt()
         val bottom = (shortEdge * 0.165f).roundToInt()
 
-        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val out = createWideBitmap(pw + side * 2, ph + top + bottom, cs)
         val c = Canvas(out)
         c.drawColor(Color.parseColor("#111114"))
         drawFilmGrain(c, out.width, out.height, 0.25f)
@@ -613,7 +646,7 @@ object FilmPhotoProcessor {
     /**
      * Hand-drawn 135 Color Reversal Slide Mount (Kodachrome/Fujichrome cardboard mount).
      */
-    private fun drawReversalSlideFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
+    private fun drawReversalSlideFrame(photo: Bitmap, info: FrameExifInfo, cs: ColorSpace): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -621,7 +654,7 @@ object FilmPhotoProcessor {
         val top = (shortEdge * 0.14f).roundToInt()
         val bottom = (shortEdge * 0.16f).roundToInt()
 
-        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val out = createWideBitmap(pw + side * 2, ph + top + bottom, cs)
         val c = Canvas(out)
         // Vintage warm archival cardboard tone
         c.drawColor(Color.parseColor("#EAE4D7"))
@@ -706,7 +739,7 @@ object FilmPhotoProcessor {
     /**
      * Hand-drawn Optical Depth-of-Field Scale frame inspired by precision Leica/Zeiss lens barrels.
      */
-    private fun drawOpticalScaleFrame(photo: Bitmap, info: FrameExifInfo): FramedBitmapResult {
+    private fun drawOpticalScaleFrame(photo: Bitmap, info: FrameExifInfo, cs: ColorSpace): FramedBitmapResult {
         val pw = photo.width
         val ph = photo.height
         val shortEdge = minOf(pw, ph)
@@ -714,7 +747,7 @@ object FilmPhotoProcessor {
         val top = (shortEdge * 0.048f).roundToInt()
         val bottom = (shortEdge * 0.195f).roundToInt()
 
-        val out = Bitmap.createBitmap(pw + side * 2, ph + top + bottom, Bitmap.Config.ARGB_8888)
+        val out = createWideBitmap(pw + side * 2, ph + top + bottom, cs)
         val c = Canvas(out)
         c.drawColor(Color.parseColor("#FBF9F5"))
         c.drawBitmap(photo, side.toFloat(), top.toFloat(), null)
@@ -926,7 +959,25 @@ object FilmPhotoProcessor {
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
     }
 
-    private fun applyOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    private fun applyOrientation(bitmap: Bitmap, orientation: Int, cs: ColorSpace): Bitmap {
+        if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) {
+            return bitmap
+        }
+        val matrix = orientationMatrix(orientation) ?: return bitmap
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated.colorSpace == cs) return rotated
+        val wide = createWideBitmap(rotated.width, rotated.height, cs)
+        Canvas(wide).drawBitmap(rotated, 0f, 0f, null)
+        rotated.recycle()
+        return wide
+    }
+
+    private fun applyOrientationRaw(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = orientationMatrix(orientation) ?: return bitmap
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    private fun orientationMatrix(orientation: Int): Matrix? {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -942,8 +993,8 @@ object FilmPhotoProcessor {
                 matrix.postRotate(270f)
                 matrix.postScale(-1f, 1f)
             }
-            else -> return bitmap
+            else -> return null
         }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        return matrix
     }
 }

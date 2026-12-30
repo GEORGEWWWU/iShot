@@ -15,8 +15,8 @@ class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("ishot_prefs_v1", Context.MODE_PRIVATE)
 
     fun loadStudioConfig(): StudioConfig {
-        val presetName = prefs.getString(KEY_FILM_PRESET, FilmPreset.PORTRA_400.name)
-        val preset = runCatching { FilmPreset.valueOf(presetName ?: "") }.getOrDefault(FilmPreset.PORTRA_400)
+        val presetName = prefs.getString(KEY_FILM_PRESET, FilmPreset.FUJI_CLASSIC_NEG.name)
+        val preset = runCatching { FilmPreset.valueOf(presetName ?: "") }.getOrDefault(FilmPreset.FUJI_CLASSIC_NEG)
 
         val frameName = prefs.getString(KEY_FRAME_STYLE, FrameStyle.NONE.name)
         val frame = runCatching { FrameStyle.valueOf(frameName ?: "") }.getOrDefault(FrameStyle.NONE)

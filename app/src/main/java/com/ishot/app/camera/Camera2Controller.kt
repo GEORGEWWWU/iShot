@@ -122,23 +122,44 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * Checks whether the cached thumbnail's MediaStore URI still exists (not deleted in system gallery).
-     * If deleted, automatically loads the newest remaining photo in DCIM/iShot or clears to null.
+     * Checks whether the cached thumbnail's MediaStore URI still exists and is NOT trashed/deleted.
+     * ColorOS moves deleted photos to recycle bin (IS_TRASHED=1), so we strictly filter IS_TRASHED=0.
      */
     fun validateLastSavedPhoto() {
         ioScope.launch {
             val current = _lastSavedPhoto.value
             val resolver = context.contentResolver
             if (current != null) {
-                val stillExists = runCatching {
-                    resolver.query(current.uri, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { c ->
-                        c.moveToFirst()
+                val stillValid = runCatching {
+                    val cols = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        arrayOf(
+                            MediaStore.Images.Media._ID,
+                            MediaStore.MediaColumns.IS_TRASHED,
+                            MediaStore.MediaColumns.IS_PENDING
+                        )
+                    } else {
+                        arrayOf(MediaStore.Images.Media._ID, MediaStore.MediaColumns.IS_PENDING)
+                    }
+                    val activeInStore = resolver.query(current.uri, cols, null, null, null)?.use { c ->
+                        if (!c.moveToFirst()) {
+                            false
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            c.getInt(1) == 0 && c.getInt(2) == 0
+                        } else {
+                            c.getInt(1) == 0
+                        }
                     } ?: false
+                    if (!activeInStore) {
+                        false
+                    } else {
+                        // Also verify underlying file descriptor is actually readable
+                        resolver.openFileDescriptor(current.uri, "r")?.use { true } ?: false
+                    }
                 }.getOrDefault(false)
-                if (stillExists) return@launch
+                if (stillValid) return@launch
             }
 
-            // Current photo was deleted (or not yet loaded); query newest valid image in DCIM/iShot
+            // Current photo was deleted/trashed (or not yet loaded); query newest active image in DCIM/iShot
             val latest = runCatching {
                 val projection = arrayOf(
                     MediaStore.Images.Media._ID,
@@ -146,29 +167,39 @@ class Camera2Controller(private val context: Context) {
                     MediaStore.Images.Media.WIDTH,
                     MediaStore.Images.Media.HEIGHT
                 )
-                val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_TRASHED} = 0 AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+                } else {
+                    "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+                }
                 val args = arrayOf("%DCIM/iShot%")
                 val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
                 resolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, selection, args, sort)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
+                    while (cursor.moveToFirst() || cursor.moveToNext()) {
                         val id = cursor.getLong(0)
                         val name = cursor.getString(1) ?: "iShot.jpg"
                         val w = cursor.getInt(2)
                         val h = cursor.getInt(3)
                         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                        val thumb = resolver.openInputStream(uri)?.use { stream ->
-                            val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
-                            BitmapFactory.decodeStream(stream, null, opts)
+                        val thumb = runCatching {
+                            resolver.openInputStream(uri)?.use { stream ->
+                                val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
+                                BitmapFactory.decodeStream(stream, null, opts)
+                            }
+                        }.getOrNull()
+                        if (thumb != null) {
+                            return@use SavedPhotoResult(
+                                uri = uri,
+                                displayName = name,
+                                width = w,
+                                height = h,
+                                exifSummary = "",
+                                thumbnail = thumb
+                            )
                         }
-                        SavedPhotoResult(
-                            uri = uri,
-                            displayName = name,
-                            width = w,
-                            height = h,
-                            exifSummary = "",
-                            thumbnail = thumb
-                        )
-                    } else null
+                        if (!cursor.moveToNext()) break
+                    }
+                    null
                 }
             }.getOrNull()
 

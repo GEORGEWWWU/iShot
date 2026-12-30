@@ -67,6 +67,12 @@
   - **焦段专业显示**：镜头切换与变焦浮标全面改为真实等效焦段（`15mm / 24mm / 73mm` 及实时 `35mm / 50mm / 85mm` 等）。
   - **UI 与相册细节修复**：成片/冲印状态条从取景框移至底部拍摄栏顶部（零遮挡取景画面）；每次回到前台自动校验 `MediaStore` URI，彻底解决删除照片后左下角相册缩略图残留的问题。
 
+- [x] **v1.0.1 横屏拍照支持、真 3D LUT 富士/徕卡/柯达胶卷科学、单点画幅切换与回收站清理修复**：
+  - **完整横屏拍照支持**：解除竖屏锁定（`fullUser` + `configChanges` 零重建断流），`TextureView` 新增 `displayRotation` 旋转 + 居中无拉伸矩阵，横屏自动切换为右侧人体工学竖排拇指操控台 + 全景横置取景框。
+  - **真 17×17×17 三线性插值 3D LUT 胶片色彩引擎**（`FilmLutEngine`）：基于富士/徕卡/柯达胶片色彩科学（H&D 特征 S 曲线、暗部/高光分离染色、HSL 分色控制）全面替换为 9 款高质感胶卷（`原片 Clean`、`Fuji Classic Neg (NC)`、`Fuji Classic Chrome (CC)`、`Leica Classic (CLS)`、`Leica Eternal (ETN)`、`Kodak Portra 400`、`Kodak Gold 200`、`CineStill 800T`、`Leica Monochrom (BW)`）。
+  - **画幅切换收进顶部单点循环**：移除多余展开条，点击顶部画幅胶囊直接循环切换，零空间浪费。
+  - **彻底修复 ColorOS 回收站照片残留**：`MediaStore` 校验严格过滤 `IS_TRASHED = 0 AND IS_PENDING = 0` 并校验文件描述符可读性。
+
 ## 后续可选演进方向
 - 支持外部 `.cube` 3D LUT 文件导入与管理
 - 胶卷卷数/36 张计数仪式感模式与设置持久化（DataStore/SharedPreferences）

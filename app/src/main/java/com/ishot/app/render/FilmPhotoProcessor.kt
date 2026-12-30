@@ -174,23 +174,17 @@ object FilmPhotoProcessor {
             uprightFull
         }
 
-        // Step 1: Apply film color matrix, grain, and vignette in full Display P3 wide gamut
-        val graded = if (!studio.filter.isIdentity) {
-            val target = createWideBitmap(upright.width, upright.height, workingCs)
-            val c = Canvas(target)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(FilmColorScience.buildColorMatrix(studio.filter))
-            }
-            c.drawBitmap(upright, 0f, 0f, paint)
-            upright.recycle()
-            target
-        } else if (upright.isMutable && upright.colorSpace == workingCs) {
+        // Step 1: Apply true 17x17x17 3D LUT film color grading, grain, and vignette in Display P3 wide gamut
+        val graded = if (upright.isMutable && upright.colorSpace == workingCs) {
             upright
         } else {
             val target = createWideBitmap(upright.width, upright.height, workingCs)
             Canvas(target).drawBitmap(upright, 0f, 0f, null)
             upright.recycle()
             target
+        }
+        if (!studio.filter.isIdentity) {
+            FilmLutEngine.apply3DLut(graded, studio.filter)
         }
         val photoCanvas = Canvas(graded)
 

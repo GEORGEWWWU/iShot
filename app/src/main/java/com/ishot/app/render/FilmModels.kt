@@ -10,18 +10,20 @@ enum class FilmPreset(
     val accentHex: Long
 ) {
     CLEAN("RAW", "原片 Clean", "忠实还原原生质感", 0xFFE6E1D6),
-    PORTRA_400("P400", "Portra 400", "柔和暖肤 · 经典人像", 0xFFE5A96D),
-    GOLD_200("G200", "Gold 200", "复古金黄 · 温暖日落", 0xFFE6B44C),
-    CLASSIC_CHROME("CC", "Classic Chrome", "纪实沉稳 · 克制低饱", 0xFF7FA3B0),
-    SUPERIA_400("S400", "Superia 400", "清透青绿 · 日系街拍", 0xFF6FB597),
-    CINESTILL_800T("800T", "CineStill 800T", "冷青暗部 · 电影霓虹", 0xFF6C96C9),
-    ILFORD_HP5("HP5", "Ilford HP5", "银盐黑白 · 细腻灰阶", 0xFFB0B0B6)
+    FUJI_CLASSIC_NEG("NC", "Fuji Classic Neg", "青绿暗部 · 暖调负片", 0xFF5FA69B),
+    FUJI_CLASSIC_CHROME("CC", "Fuji Classic Chrome", "纪实低饱 · 沉稳正片", 0xFF7FA3B0),
+    LEICA_CLASSIC("CLS", "Leica Classic", "德味暖灰 · 经典负片", 0xFFD99A6C),
+    LEICA_ETERNAL("ETN", "Leica Eternal", "深邃高反差 · 电影德味", 0xFFC76B78),
+    KODAK_PORTRA_400("P400", "Kodak Portra 400", "柔润粉彩 · 人像金标", 0xFFE5A96D),
+    KODAK_GOLD_200("G200", "Kodak Gold 200", "怀旧金黄 · 日光负片", 0xFFE6B44C),
+    CINESTILL_800T("800T", "CineStill 800T", "钨丝冷青 · 霓虹夜拍", 0xFF6C96C9),
+    LEICA_MONOCHROM("BW", "Leica Monochrom", "银盐高反差 · 全色黑白", 0xFFB8B8BE)
 }
 
 data class FilmFilterParams(
-    val preset: FilmPreset = FilmPreset.PORTRA_400,
-    val intensity: Float = 0.85f,
-    val grain: Float = 0.18f,
+    val preset: FilmPreset = FilmPreset.FUJI_CLASSIC_NEG,
+    val intensity: Float = 0.90f,
+    val grain: Float = 0.20f,
     val vignette: Float = 0.22f,
     val warmth: Float = 0.0f // -1.0 (cool) to +1.0 (warm)
 ) {
@@ -107,114 +109,9 @@ data class StudioConfig(
 object FilmColorScience {
 
     /**
-     * Builds a 5x4 ColorMatrix matching the selected film stock, intensity, and warmth.
-     * Used identically by both the real-time GPU preview RenderEffect and full-res still capture.
+     * Real-time GPU RenderEffect preview matrix calibrated to each 3D LUT film stock.
      */
     fun buildColorMatrix(params: FilmFilterParams): ColorMatrix {
-        val base = presetMatrix(params.preset)
-        val blended = lerpIdentity(base, params.intensity.coerceIn(0f, 1f))
-        if (kotlin.math.abs(params.warmth) > 0.01f) {
-            val w = params.warmth.coerceIn(-1f, 1f)
-            val warmMatrix = ColorMatrix(
-                floatArrayOf(
-                    1f + w * 0.10f, 0f, 0f, 0f, w * 8f,
-                    0f, 1f + w * 0.02f, 0f, 0f, w * 2f,
-                    0f, 0f, 1f - w * 0.11f, 0f, -w * 8f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-            blended.postConcat(warmMatrix)
-        }
-        return blended
-    }
-
-    private fun presetMatrix(preset: FilmPreset): ColorMatrix {
-        return when (preset) {
-            FilmPreset.CLEAN -> ColorMatrix()
-
-            // Kodak Portra 400: warm golden-peach highlights, gentle contrast, soft lifted blacks
-            FilmPreset.PORTRA_400 -> ColorMatrix(
-                floatArrayOf(
-                    1.06f, 0.04f, -0.02f, 0f, 6f,
-                    0.02f, 1.03f, 0.00f, 0f, 3f,
-                    -0.02f, 0.02f, 0.92f, 0f, 7f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-
-            // Kodak Gold 200: nostalgic warm golden cast, rich reds/yellows, nostalgic shadows
-            FilmPreset.GOLD_200 -> ColorMatrix(
-                floatArrayOf(
-                    1.12f, 0.06f, -0.04f, 0f, 8f,
-                    0.02f, 1.05f, -0.02f, 0f, 4f,
-                    -0.05f, 0.01f, 0.84f, 0f, 4f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-
-            // Fuji Classic Chrome: muted documentary tones, slightly cool shadows, crisp contrast
-            FilmPreset.CLASSIC_CHROME -> {
-                val sat = ColorMatrix().apply { setSaturation(0.76f) }
-                val tone = ColorMatrix(
-                    floatArrayOf(
-                        1.08f, 0.00f, 0.00f, 0f, -8f,
-                        0.00f, 1.06f, 0.02f, 0f, -5f,
-                        0.00f, 0.03f, 1.02f, 0f, 4f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-                sat.postConcat(tone)
-                sat
-            }
-
-            // Fuji Superia 400: crisp cyan-green shadows, airy Japanese street look
-            FilmPreset.SUPERIA_400 -> ColorMatrix(
-                floatArrayOf(
-                    0.99f, 0.02f, -0.01f, 0f, 2f,
-                    0.01f, 1.07f, 0.02f, 0f, 6f,
-                    -0.01f, 0.04f, 1.04f, 0f, 5f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-
-            // CineStill 800T: tungsten-balanced teal shadows with warm cinematic highlights
-            FilmPreset.CINESTILL_800T -> ColorMatrix(
-                floatArrayOf(
-                    1.04f, 0.02f, -0.06f, 0f, -4f,
-                    0.00f, 1.04f, 0.04f, 0f, 4f,
-                    0.02f, 0.08f, 1.14f, 0f, 10f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-
-            // Ilford HP5 Plus: classic high-latitude monochrome with subtle silver contrast
-            FilmPreset.ILFORD_HP5 -> {
-                val bw = ColorMatrix().apply { setSaturation(0f) }
-                val contrast = ColorMatrix(
-                    floatArrayOf(
-                        1.14f, 0f, 0f, 0f, -10f,
-                        0f, 1.14f, 0f, 0f, -10f,
-                        0f, 0f, 1.14f, 0f, -10f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-                bw.postConcat(contrast)
-                bw
-            }
-        }
-    }
-
-    private fun lerpIdentity(target: ColorMatrix, t: Float): ColorMatrix {
-        val id = floatArrayOf(
-            1f, 0f, 0f, 0f, 0f,
-            0f, 1f, 0f, 0f, 0f,
-            0f, 0f, 1f, 0f, 0f,
-            0f, 0f, 0f, 1f, 0f
-        )
-        val src = target.array
-        val out = FloatArray(20) { idx ->
-            id[idx] + (src[idx] - id[idx]) * t
-        }
-        return ColorMatrix(out)
+        return FilmLutEngine.buildPreviewColorMatrix(params)
     }
 }
